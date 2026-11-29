@@ -298,6 +298,20 @@ public class BrokerMeter implements AbstractMetrics.Meter {
   public static final BrokerMeter GRPC_TRANSPORT_READY = create("GRPC_TRANSPORT_READY", "grpcTransport", true);
   public static final BrokerMeter GRPC_TRANSPORT_TERMINATED = create(
       "GRPC_TRANSPORT_TERMINATED", "grpcTransport", true);
+  // Postgres wire protocol endpoint metrics
+  /// Number of queries run through the Postgres wire protocol endpoint.
+  public static final BrokerMeter PGWIRE_QUERIES = create("PGWIRE_QUERIES", "queries", true);
+  /// Number of rows sent to Postgres wire protocol clients.
+  public static final BrokerMeter PGWIRE_ROWS_RETURNED = create("PGWIRE_ROWS_RETURNED", "rows", true);
+  /// Number of errors sent to Postgres wire protocol clients, keyed by SQLSTATE.
+  public static final BrokerMeter PGWIRE_ERRORS = create("PGWIRE_ERRORS", "errors", false);
+  /// Number of honored Postgres wire protocol cancel requests.
+  public static final BrokerMeter PGWIRE_CANCELS = create("PGWIRE_CANCELS", "cancels", true);
+  /// Number of failed Postgres wire protocol authentications.
+  public static final BrokerMeter PGWIRE_AUTH_FAILURES = create("PGWIRE_AUTH_FAILURES", "failures", true);
+  /// Number of Postgres wire protocol connections refused because a connection cap was reached.
+  public static final BrokerMeter PGWIRE_CONNECTIONS_REJECTED =
+      create("PGWIRE_CONNECTIONS_REJECTED", "connections", true);
   // Workload related metrics
   public static final BrokerMeter WORKLOAD_QUERIES = create("WORKLOAD_QUERIES", "queries", false);
   public static final BrokerMeter WORKLOAD_BUDGET_EXCEEDED = create("WORKLOAD_QUERY_EXCEPTIONS", "exceptions", true);

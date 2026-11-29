@@ -80,6 +80,20 @@ public enum BrokerGauge implements AbstractMetrics.Gauge {
   /// The estimated number of query server threads for all currently running multi-stage queries.
   ESTIMATED_MSE_SERVER_THREADS("number", true),
 
+  // Postgres wire protocol endpoint metrics
+  /// Authenticated Postgres wire protocol sessions.
+  PGWIRE_SESSIONS("sessions", true),
+  /// Postgres wire protocol connections that have not completed authentication.
+  PGWIRE_PREAUTH_CONNECTIONS("connections", true),
+  /// Postgres wire protocol queries that are running.
+  PGWIRE_QUERIES_IN_FLIGHT("queries", true),
+  /// Bytes reserved from the Postgres wire protocol result budget.
+  PGWIRE_BYTES_BUDGET_USED("bytes", true),
+  /// Open portals and cursors across Postgres wire protocol sessions.
+  PGWIRE_PORTALS("portals", true),
+  /// Postgres wire protocol queries waiting for an execution slot.
+  PGWIRE_QUEUE_DEPTH("queries", true),
+
   // gRPC Netty buffer metrics
   GRPC_NETTY_POOLED_USED_DIRECT_MEMORY("bytes", true),
   GRPC_NETTY_POOLED_USED_HEAP_MEMORY("bytes", true),

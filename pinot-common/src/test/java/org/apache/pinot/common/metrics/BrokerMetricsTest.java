@@ -51,4 +51,15 @@ public class BrokerMetricsTest {
     assertEquals(BrokerMetrics.getTagForPreferredPool(queryOptionWithPreferredPool), "preferredPoolOptSet",
         "Should return preferredPoolOptSet when queryOption contains ORDERED_PREFERRED_POOLS");
   }
+
+  @Test
+  public void testPgWireMetricNames() {
+    assertEquals(BrokerMeter.PGWIRE_QUERIES.getMeterName(), "pgwireQueries");
+    assertEquals(BrokerMeter.PGWIRE_ERRORS.getMeterName(), "pgwireErrors");
+    // Errors are counted per SQLSTATE key, so the meter is not global
+    assertEquals(BrokerMeter.PGWIRE_ERRORS.isGlobal(), false);
+    assertEquals(BrokerMeter.PGWIRE_QUERIES.isGlobal(), true);
+    assertEquals(BrokerGauge.PGWIRE_SESSIONS.getGaugeName(), "pgwireSessions");
+    assertEquals(BrokerGauge.PGWIRE_BYTES_BUDGET_USED.getUnit(), "bytes");
+  }
 }
