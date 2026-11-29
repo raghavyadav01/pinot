@@ -50,6 +50,7 @@ import org.apache.helix.zookeeper.constant.ZkSystemPropertyKeys;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
 import org.apache.pinot.broker.broker.AccessControlFactory;
 import org.apache.pinot.broker.broker.BrokerAdminApiApplication;
+import org.apache.pinot.broker.broker.BrokerAuxiliaryServer;
 import org.apache.pinot.broker.grpc.BrokerGrpcServer;
 import org.apache.pinot.broker.queryquota.HelixExternalViewBasedQueryQuotaManager;
 import org.apache.pinot.broker.queryquota.QueryQuotaManager;
@@ -120,6 +121,7 @@ import org.apache.pinot.spi.eventlistener.query.BrokerQueryEventListenerFactory;
 import org.apache.pinot.spi.filesystem.PinotFSFactory;
 import org.apache.pinot.spi.metrics.PinotMetricUtils;
 import org.apache.pinot.spi.metrics.PinotMetricsRegistry;
+import org.apache.pinot.spi.plugin.PluginManager;
 import org.apache.pinot.spi.services.ServiceRole;
 import org.apache.pinot.spi.services.ServiceStartable;
 import org.apache.pinot.spi.utils.CommonConstants;
@@ -202,6 +204,7 @@ public abstract class BaseBrokerStarter implements ServiceStartable {
   protected AbstractResponseStore _responseStore;
   protected ScheduledExecutorService _responseStoreCleanupExecutor;
   protected BrokerGrpcServer _brokerGrpcServer;
+  protected BrokerAuxiliaryServer _pgWireServer;
   protected FailureDetector _failureDetector;
   protected ThreadAccountant _threadAccountant;
   /// Startup data-plane warmup config. Read once in `start()`.
@@ -307,6 +310,26 @@ public abstract class BaseBrokerStarter implements ServiceStartable {
         accessControlFactory, queryQuotaManager, tableCache, nettyConfig, tlsConfig,
         serverRoutingStatsManager, failureDetector, threadAccountant, multiClusterRoutingContext,
         materializedViewHandler);
+  }
+
+  /// Creates the Postgres wire protocol server, which lives in the optional `pinot-broker-pgwire` module and is
+  /// therefore loaded reflectively. Called only when [Broker.PgWire#KEY_OF_PORT] is configured.
+  ///
+  /// The server class must have a public constructor taking the broker configuration, the broker id, the
+  /// [BrokerRequestHandler], the [AccessControlFactory] and the [TableCache].
+  protected BrokerAuxiliaryServer createPgWireServer(String brokerId) {
+    LOGGER.info("Initializing Postgres wire protocol server");
+    try {
+      return PluginManager.get().createInstance(Broker.PgWire.SERVER_CLASS_NAME,
+          new Class[]{PinotConfiguration.class, String.class, BrokerRequestHandler.class, AccessControlFactory.class,
+              TableCache.class},
+          new Object[]{_brokerConf, brokerId, _brokerRequestHandler, _accessControlFactory, _tableCache});
+    } catch (ClassNotFoundException | NoClassDefFoundError e) {
+      throw new IllegalStateException(
+          "'" + Broker.PgWire.KEY_OF_PORT + "' is set but the pinot-broker-pgwire module is not on the classpath", e);
+    } catch (Exception e) {
+      throw new IllegalStateException("Failed to create the Postgres wire protocol server", e);
+    }
   }
 
   /// Override to supply a custom [GrpcBrokerRequestHandler] subclass. Pass `null` for
@@ -692,6 +715,17 @@ public abstract class BaseBrokerStarter implements ServiceStartable {
       _brokerGrpcServer.start();
     } else {
       LOGGER.info("BrokerGrpcServer is not enabled");
+    }
+
+    if (_brokerConf.containsKey(Broker.PgWire.KEY_OF_PORT)) {
+      _pgWireServer = createPgWireServer(brokerId);
+      try {
+        _pgWireServer.start();
+      } catch (Exception e) {
+        throw new IllegalStateException("Failed to start the Postgres wire protocol server", e);
+      }
+    } else {
+      LOGGER.info("Postgres wire protocol server is not enabled");
     }
 
     LOGGER.info("Initializing cluster change mediator");
@@ -1180,6 +1214,11 @@ public abstract class BaseBrokerStarter implements ServiceStartable {
       Thread.sleep(delayShutdownTimeMs);
     } catch (Exception e) {
       LOGGER.error("Caught exception while waiting for shutdown delay of {}ms", delayShutdownTimeMs, e);
+    }
+
+    if (_pgWireServer != null) {
+      LOGGER.info("Stopping Postgres wire protocol server");
+      _pgWireServer.shutdown();
     }
 
     if (_brokerGrpcServer != null) {

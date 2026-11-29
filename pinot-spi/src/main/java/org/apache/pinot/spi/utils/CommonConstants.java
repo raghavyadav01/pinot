@@ -1480,6 +1480,20 @@ public class CommonConstants {
       public static final boolean DEFAULT_STRICT_REPLICA_GROUP_ENABLED = true;
     }
 
+    /// Configuration of the optional Postgres wire protocol endpoint hosted by the broker. The endpoint is
+    /// implemented by the `pinot-broker-pgwire` module; the broker only starts it when [#KEY_OF_PORT] is set.
+    public static class PgWire {
+      public static final String KEY_OF_PORT = "pinot.broker.pgwire.port";
+      public static final String KEY_OF_TLS_CERT_PATH = "pinot.broker.pgwire.tls.cert.path";
+      public static final String KEY_OF_TLS_KEY_PATH = "pinot.broker.pgwire.tls.key.path";
+      public static final String KEY_OF_MAX_ROWS = "pinot.broker.pgwire.max.rows";
+      public static final String KEY_OF_MAX_CONCURRENT_QUERIES = "pinot.broker.pgwire.max.concurrent.queries";
+      public static final String KEY_OF_GLOBAL_BYTES_BUDGET = "pinot.broker.pgwire.global.bytes.budget";
+      /// Fully qualified name of the server class, loaded reflectively so that the broker has no compile-time
+      /// dependency on the module.
+      public static final String SERVER_CLASS_NAME = "org.apache.pinot.broker.pgwire.PgWireBrokerServer";
+    }
+
     public static class Grpc {
       public static final String KEY_OF_GRPC_PORT = "pinot.broker.grpc.port";
       public static final String KEY_OF_GRPC_TLS_ENABLED = "pinot.broker.grpc.tls.enabled";

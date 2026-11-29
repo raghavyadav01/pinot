@@ -25,6 +25,8 @@ import org.testng.annotations.Test;
 
 import static org.apache.pinot.spi.utils.CommonConstants.Broker.CONFIG_OF_ALLOWED_TABLES_FOR_EMITTING_METRICS;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 
 
 /// Tests the list configs that [BaseBrokerStarter] reads. The cluster config test sets the value with
@@ -49,5 +51,13 @@ public class BaseBrokerStarterTest {
   @Test
   public void testAllowedTablesForEmittingMetricsUnset() {
     assertEquals(BaseBrokerStarter.getAllowedTablesForEmittingMetrics(new PinotConfiguration()), List.of());
+  }
+
+  @Test
+  public void testCreatePgWireServerFailsWithClearMessageWhenModuleIsMissing() {
+    // The pgwire module is not a dependency of pinot-broker, so the reflective lookup must fail with a clear message
+    IllegalStateException e = expectThrows(IllegalStateException.class,
+        () -> new HelixBrokerStarter().createPgWireServer("Broker_localhost_8099"));
+    assertTrue(e.getMessage().contains("pinot-broker-pgwire"), e.getMessage());
   }
 }
