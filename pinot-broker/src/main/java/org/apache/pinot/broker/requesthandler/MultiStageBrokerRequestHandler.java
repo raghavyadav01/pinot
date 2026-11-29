@@ -465,6 +465,7 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
 
       // Apply broker-default query options before branching to EXPLAIN/execute so both paths see the same options.
       applyBrokerDefaultQueryOptions(compiledQuery.getOptions());
+      validateResultLimitOptions(compiledQuery.getOptions());
       prepareCompiledQueryForPlanning(compiledQuery, requestId, requestContext, httpHeaders);
 
       if (sqlNodeAndOptions.getSqlNode().getKind() == SqlKind.EXPLAIN) {
@@ -473,6 +474,17 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
         return query(compiledQuery, requestId, requesterIdentity, requestContext, httpHeaders, queryTimer,
             rlsFiltersApplied.get(), queryWasLogged, workloadName);
       }
+    }
+  }
+
+  /// Rejects malformed `maxRowsInResult` and `maxBytesInResult` values up front so that a bad value cannot surface in
+  /// the reduce stage after the query was already dispatched to the servers.
+  private static void validateResultLimitOptions(Map<String, String> queryOptions) {
+    try {
+      QueryOptionsUtils.getMaxRowsInResult(queryOptions);
+      QueryOptionsUtils.getMaxBytesInResult(queryOptions);
+    } catch (IllegalArgumentException e) {
+      throw QueryErrorCode.QUERY_VALIDATION.asException(e.getMessage());
     }
   }
 

@@ -736,6 +736,21 @@ public class QueryOptionsUtils {
     return checkedParseIntPositive(QueryOptionKey.MAX_ROWS_IN_JOIN, maxRowsInJoin);
   }
 
+  /// Returns the maximum number of rows the multi-stage broker reduce stage may collect, or `null` when unbounded.
+  @Nullable
+  public static Integer getMaxRowsInResult(Map<String, String> queryOptions) {
+    String maxRowsInResult = queryOptions.get(QueryOptionKey.MAX_ROWS_IN_RESULT);
+    return checkedParseIntPositive(QueryOptionKey.MAX_ROWS_IN_RESULT, maxRowsInResult);
+  }
+
+  /// Returns the maximum estimated size in bytes of the result collected by the multi-stage broker reduce stage, or
+  /// `null` when unbounded.
+  @Nullable
+  public static Long getMaxBytesInResult(Map<String, String> queryOptions) {
+    String maxBytesInResult = queryOptions.get(QueryOptionKey.MAX_BYTES_IN_RESULT);
+    return checkedParseLongPositive(QueryOptionKey.MAX_BYTES_IN_RESULT, maxBytesInResult);
+  }
+
   @Nullable
   public static Integer getMaxRowsInDistinct(Map<String, String> queryOptions) {
     String maxRowsInDistinct = queryOptions.get(QueryOptionKey.MAX_ROWS_IN_DISTINCT);

@@ -1103,6 +1103,15 @@ public class CommonConstants {
         // Early terminate after seeing no new distinct keys for this many scanned rows.
         public static final String MAX_ROWS_WITHOUT_CHANGE_IN_DISTINCT = "maxRowsWithoutChangeInDistinct";
 
+        // Maximum number of rows the multi-stage broker reduce stage may collect into the result table. When the limit
+        // is exceeded the query is aborted with RESULT_ROW_LIMIT_EXCEEDED before further rows are materialized.
+        // Unset (default) means unbounded.
+        public static final String MAX_ROWS_IN_RESULT = "maxRowsInResult";
+        // Maximum estimated heap size in bytes of the result table collected by the multi-stage broker reduce stage.
+        // The size is measured as values are appended; when exceeded the query is aborted with
+        // RESULT_SIZE_LIMIT_EXCEEDED. Unset (default) means unbounded.
+        public static final String MAX_BYTES_IN_RESULT = "maxBytesInResult";
+
         // Handle WINDOW Overflow
         public static final String MAX_ROWS_IN_WINDOW = "maxRowsInWindow";
         public static final String WINDOW_OVERFLOW_MODE = "windowOverflowMode";

@@ -958,7 +958,9 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
     }
     DataSchema resultSchema = new DataSchema(columnNames, columnTypes);
 
-    ArrayList<Object[]> resultRows = new ArrayList<>();
+    ReduceResultCollector collector =
+        new ReduceResultCollector(numColumns, QueryOptionsUtils.getMaxRowsInResult(queryOptions),
+            QueryOptionsUtils.getMaxBytesInResult(queryOptions));
     MseBlock block;
     MultiStageQueryStats queryStats;
     try (OpChain opChain = OpChainConverterDispatcher.convert(rootNode, opChainExecutionContext, (a, b) -> {
@@ -968,13 +970,26 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
       while (block.isData()) {
         MseBlock.Data dataBlock = (MseBlock.Data) block;
         if (dataBlock.isSerialized()) {
-          reduceSerialized(dataBlock.asSerialized(), resultRows, numColumns, resultFields, columnTypes);
+          reduceSerialized(dataBlock.asSerialized(), collector, resultFields, columnTypes);
         } else {
-          reduceRowHeap(dataBlock.asRowHeap(), resultRows, numColumns, resultFields, columnTypes);
+          reduceRowHeap(dataBlock.asRowHeap(), collector, resultFields, columnTypes);
+        }
+        if (collector.isLimitExceeded()) {
+          break;
         }
         block = rootOperator.nextBlock();
       }
       queryStats = rootOperator.calculateStats();
+      if (collector.isLimitExceeded()) {
+        // Stop the broker-side operators and release the mailbox buffers of the remaining stages
+        QueryErrorCode limitCode = collector.getLimitErrorCode();
+        rootOperator.cancel(new QueryException(limitCode, collector.getLimitException().getMessage()));
+      }
+    }
+    if (collector.isLimitExceeded()) {
+      // The op chain is closed by now, which stops the broker-side operators. The caller cancels the query on the
+      // servers when the result carries a processing exception.
+      return new QueryResult(collector.getLimitException(), queryStats, System.currentTimeMillis() - startTimeMs);
     }
     // TODO: Improve the error handling, e.g. return partial response
     if (block.isError()) {
@@ -1005,31 +1020,35 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
       return new QueryResult(processingEx, queryStats, System.currentTimeMillis() - startTimeMs);
     }
     assert block.isSuccess();
-    return new QueryResult(new ResultTable(resultSchema, resultRows), queryStats,
+    return new QueryResult(new ResultTable(resultSchema, collector.getRows()), queryStats,
         System.currentTimeMillis() - startTimeMs);
   }
 
-  private static void reduceSerialized(SerializedDataBlock block, ArrayList<Object[]> resultRows, int numColumns,
+  private static void reduceSerialized(SerializedDataBlock block, ReduceResultCollector collector,
       PairList<Integer, String> resultFields, ColumnDataType[] columnTypes) {
     DataBlock dataBlock = block.getDataBlock();
     if (dataBlock.getNumberOfRows() > 0) {
       List<Object[]> rawRows = DataBlockExtractUtils.extractRows(dataBlock);
-      toExternalList(resultRows, numColumns, resultFields, columnTypes, rawRows);
+      toExternalList(collector, resultFields, columnTypes, rawRows);
     }
   }
 
-  private static void reduceRowHeap(RowHeapDataBlock block, ArrayList<Object[]> resultRows, int numColumns,
+  private static void reduceRowHeap(RowHeapDataBlock block, ReduceResultCollector collector,
       PairList<Integer, String> resultFields, ColumnDataType[] columnTypes) {
     List<Object[]> rows = block.getRows();
     if (!rows.isEmpty()) {
-      toExternalList(resultRows, numColumns, resultFields, columnTypes, rows);
+      toExternalList(collector, resultFields, columnTypes, rows);
     }
   }
 
-  private static void toExternalList(ArrayList<Object[]> resultRows, int numColumns,
-      PairList<Integer, String> resultFields, ColumnDataType[] columnTypes, List<Object[]> rows) {
-    resultRows.ensureCapacity(resultRows.size() + rows.size());
+  private static void toExternalList(ReduceResultCollector collector, PairList<Integer, String> resultFields,
+      ColumnDataType[] columnTypes, List<Object[]> rows) {
+    int numColumns = columnTypes.length;
+    collector.ensureCapacity(rows.size());
     for (Object[] rawRow : rows) {
+      if (!collector.canAddRow()) {
+        return;
+      }
       Object[] row = new Object[numColumns];
       for (int i = 0; i < numColumns; i++) {
         Object rawValue = rawRow[resultFields.get(i).getKey()];
@@ -1038,7 +1057,9 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
           row[i] = dataType.format(dataType.toExternal(rawValue));
         }
       }
-      resultRows.add(row);
+      if (!collector.addRow(row)) {
+        return;
+      }
     }
   }
 

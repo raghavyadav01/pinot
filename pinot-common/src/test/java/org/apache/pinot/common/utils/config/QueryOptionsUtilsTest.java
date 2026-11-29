@@ -40,7 +40,7 @@ import static org.testng.Assert.fail;
 public class QueryOptionsUtilsTest {
   private static final List<String> POSITIVE_INT_KEYS =
       List.of(NUM_REPLICA_GROUPS_TO_QUERY, MAX_EXECUTION_THREADS, NUM_GROUPS_LIMIT, MAX_INITIAL_RESULT_HOLDER_CAPACITY,
-          MAX_STREAMING_PENDING_BLOCKS, MAX_ROWS_IN_JOIN, MAX_ROWS_IN_WINDOW);
+          MAX_STREAMING_PENDING_BLOCKS, MAX_ROWS_IN_JOIN, MAX_ROWS_IN_WINDOW, MAX_ROWS_IN_RESULT);
   private static final List<String> NON_NEGATIVE_INT_KEYS =
       List.of(MULTI_STAGE_LEAF_LIMIT, STREAMING_GROUP_BY_FLUSH_THRESHOLD, STREAMING_DISTINCT_FLUSH_THRESHOLD);
   private static final List<String> UNBOUNDED_INT_KEYS =
@@ -378,6 +378,8 @@ public class QueryOptionsUtilsTest {
         return QueryOptionsUtils.getMaxRowsInJoin(map);
       case MAX_ROWS_IN_WINDOW:
         return QueryOptionsUtils.getMaxRowsInWindow(map);
+      case MAX_ROWS_IN_RESULT:
+        return QueryOptionsUtils.getMaxRowsInResult(map);
       // Non-negative ints
       case MULTI_STAGE_LEAF_LIMIT:
         return QueryOptionsUtils.getMultiStageLeafLimit(map);
@@ -444,5 +446,16 @@ public class QueryOptionsUtilsTest {
     IllegalArgumentException e = expectThrows(IllegalArgumentException.class,
         () -> QueryOptionsUtils.getSealedInListThreshold(queryOptions, 20));
     assertTrue(e.getMessage().contains(SEALED_IN_LIST_THRESHOLD), e.getMessage());
+  }
+
+  @Test
+  public void testMaxBytesInResult() {
+    assertNull(QueryOptionsUtils.getMaxBytesInResult(Map.of()));
+    assertEquals(QueryOptionsUtils.getMaxBytesInResult(Map.of(MAX_BYTES_IN_RESULT, "10000000000")),
+        Long.valueOf(10_000_000_000L));
+    expectThrows(IllegalArgumentException.class,
+        () -> QueryOptionsUtils.getMaxBytesInResult(Map.of(MAX_BYTES_IN_RESULT, "0")));
+    expectThrows(IllegalArgumentException.class,
+        () -> QueryOptionsUtils.getMaxBytesInResult(Map.of(MAX_BYTES_IN_RESULT, "abc")));
   }
 }
