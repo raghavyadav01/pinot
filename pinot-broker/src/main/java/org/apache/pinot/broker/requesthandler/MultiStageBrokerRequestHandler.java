@@ -46,6 +46,8 @@ import javax.annotation.Nullable;
 import javax.ws.rs.WebApplicationException;
 import javax.ws.rs.core.HttpHeaders;
 import javax.ws.rs.core.Response;
+import org.apache.calcite.rel.RelRoot;
+import org.apache.calcite.rel.type.RelDataTypeField;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.hc.client5.http.io.HttpClientConnectionManager;
@@ -82,6 +84,7 @@ import org.apache.pinot.query.ImmutableQueryEnvironment;
 import org.apache.pinot.query.QueryEnvironment;
 import org.apache.pinot.query.mailbox.MailboxService;
 import org.apache.pinot.query.planner.explain.AskingServerStageExplainer;
+import org.apache.pinot.query.planner.logical.RelToPlanNodeConverter;
 import org.apache.pinot.query.planner.physical.DispatchablePlanFragment;
 import org.apache.pinot.query.planner.physical.DispatchableSubPlan;
 import org.apache.pinot.query.planner.plannode.PlanNode;
@@ -92,6 +95,7 @@ import org.apache.pinot.query.runtime.plan.MultiStageQueryStats;
 import org.apache.pinot.query.runtime.plan.StageStatsTreeNode;
 import org.apache.pinot.query.service.dispatch.QueryDispatcher;
 import org.apache.pinot.spi.accounting.ThreadAccountant;
+import org.apache.pinot.spi.auth.AuthorizationResult;
 import org.apache.pinot.spi.auth.TableAuthorizationResult;
 import org.apache.pinot.spi.auth.broker.RequesterIdentity;
 import org.apache.pinot.spi.config.instance.InstanceType;
@@ -386,6 +390,59 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
       } catch (IllegalArgumentException e) {
         // If the error code is not recognized, does nothing
       }
+    }
+  }
+
+  /// Compiles the query without planning or executing it and returns the schema of its result. Applies the first-stage
+  /// access check and the table-level authorization of [#handleRequestThrowing], so the answer never reveals the
+  /// schema of a table the requester cannot query. Failures surface as the same exceptions as a regular request.
+  @Override
+  public DataSchema describeResultSchema(String query, SqlNodeAndOptions sqlNodeAndOptions,
+      @Nullable RequesterIdentity requesterIdentity, RequestContext requestContext, @Nullable HttpHeaders httpHeaders) {
+    long requestId = _requestIdGenerator.get();
+    requestContext.setBrokerId(_brokerId);
+    requestContext.setRequestId(requestId);
+    if (requestContext.getRequestArrivalTimeMillis() <= 0) {
+      requestContext.setRequestArrivalTimeMillis(System.currentTimeMillis());
+    }
+    AuthorizationResult authorizationResult = _accessControlFactory.create().authorize(requesterIdentity);
+    if (!authorizationResult.hasAccess()) {
+      _brokerMetrics.addMeteredGlobalValue(BrokerMeter.REQUEST_DROPPED_DUE_TO_ACCESS_ERROR, 1);
+      throw new WebApplicationException("Permission denied.", Response.Status.FORBIDDEN);
+    }
+    Map<String, String> options = sqlNodeAndOptions.getOptions();
+    validateResultLimitOptions(options);
+    long startTimeMs = requestContext.getRequestArrivalTimeMillis();
+    long timeoutMs = getTimeoutMs(options);
+    Timer queryTimer = new Timer(timeoutMs, TimeUnit.MILLISECONDS);
+    long activeDeadlineMs = startTimeMs + timeoutMs;
+    long passiveDeadlineMs = activeDeadlineMs + getExtraPassiveTimeoutMs(options);
+    QueryExecutionContext executionContext =
+        new QueryExecutionContext(QueryExecutionContext.QueryType.MSE, requestId, Long.toString(requestId),
+            QueryOptionsUtils.getWorkloadName(options), startTimeMs, activeDeadlineMs, passiveDeadlineMs, _brokerId,
+            _brokerId, CommonConstants.Broker.DEFAULT_QUERY_HASH);
+    QueryThreadContext.MseWorkerInfo mseWorkerInfo =
+        new QueryThreadContext.MseWorkerInfo(0, 0, Set.of(1), Set.of());
+    try (QueryThreadContext ignore = QueryThreadContext.open(executionContext, mseWorkerInfo, _threadAccountant);
+        QueryEnvironment.CompiledQuery compiledQuery = compileQuery(requestId, query, sqlNodeAndOptions, requestContext,
+            httpHeaders, queryTimer)) {
+      validatePhysicalTablesWithMultiClusterRouting(compiledQuery.getTableNames(), compiledQuery.getOptions());
+      checkAuthorization(requesterIdentity, requestContext, httpHeaders, compiledQuery, new AtomicBoolean(false));
+      if (sqlNodeAndOptions.getSqlNode().getKind() == SqlKind.EXPLAIN) {
+        return new DataSchema(new String[]{"Execution Plan"}, new DataSchema.ColumnDataType[]{
+            DataSchema.ColumnDataType.STRING});
+      }
+      RelRoot relRoot = compiledQuery.getRelRoot();
+      List<RelDataTypeField> fields = relRoot.rel.getRowType().getFieldList();
+      int numColumns = relRoot.fields.size();
+      String[] columnNames = new String[numColumns];
+      DataSchema.ColumnDataType[] columnTypes = new DataSchema.ColumnDataType[numColumns];
+      for (int i = 0; i < numColumns; i++) {
+        columnNames[i] = relRoot.fields.get(i).getValue();
+        columnTypes[i] =
+            RelToPlanNodeConverter.convertToColumnDataType(fields.get(relRoot.fields.get(i).getKey()).getType());
+      }
+      return new DataSchema(columnNames, columnTypes);
     }
   }
 

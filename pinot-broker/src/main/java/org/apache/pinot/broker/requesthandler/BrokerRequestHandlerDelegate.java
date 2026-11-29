@@ -30,6 +30,7 @@ import org.apache.pinot.common.cursors.AbstractResponseStore;
 import org.apache.pinot.common.response.BrokerResponse;
 import org.apache.pinot.common.response.CursorResponse;
 import org.apache.pinot.common.response.broker.BrokerResponseNative;
+import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.common.utils.config.QueryOptionsUtils;
 import org.apache.pinot.common.utils.request.RequestUtils;
 import org.apache.pinot.spi.auth.broker.RequesterIdentity;
@@ -147,6 +148,17 @@ public class BrokerRequestHandlerDelegate implements BrokerRequestHandler {
       response = getCursorResponse(QueryOptionsUtils.getCursorNumRows(sqlNodeAndOptions.getOptions()), response);
     }
     return response;
+  }
+
+  @Override
+  public DataSchema describeResultSchema(String sql, SqlNodeAndOptions sqlNodeAndOptions,
+      @Nullable RequesterIdentity requesterIdentity, RequestContext requestContext, @Nullable HttpHeaders httpHeaders)
+      throws Exception {
+    if (_multiStageBrokerRequestHandler == null) {
+      throw new UnsupportedOperationException("V2 Multi-Stage query engine not enabled.");
+    }
+    return _multiStageBrokerRequestHandler.describeResultSchema(sql, sqlNodeAndOptions, requesterIdentity,
+        requestContext, httpHeaders);
   }
 
   @Override

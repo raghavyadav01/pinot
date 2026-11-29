@@ -25,8 +25,10 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.annotation.Nullable;
+import javax.ws.rs.WebApplicationException;
 import javax.ws.rs.core.HttpHeaders;
 import org.apache.pinot.broker.api.AccessControl;
+import org.apache.pinot.broker.broker.AccessControlFactory;
 import org.apache.pinot.broker.broker.AllowAllAccessControlFactory;
 import org.apache.pinot.broker.queryquota.QueryQuotaManager;
 import org.apache.pinot.common.config.provider.TableCache;
@@ -35,6 +37,8 @@ import org.apache.pinot.common.metrics.BrokerMetrics;
 import org.apache.pinot.common.response.BrokerResponse;
 import org.apache.pinot.common.response.broker.BrokerResponseNativeV2;
 import org.apache.pinot.common.response.broker.ResultTable;
+import org.apache.pinot.common.utils.DataSchema;
+import org.apache.pinot.core.routing.MockRoutingManagerFactory;
 import org.apache.pinot.core.routing.RoutingManager;
 import org.apache.pinot.query.QueryEnvironmentTestBase;
 import org.apache.pinot.query.mailbox.MailboxService;
@@ -44,16 +48,22 @@ import org.apache.pinot.query.planner.physical.PinotDispatchPlanner;
 import org.apache.pinot.query.routing.WorkerManager;
 import org.apache.pinot.query.service.dispatch.QueryDispatcher;
 import org.apache.pinot.spi.accounting.ThreadAccountantUtils;
+import org.apache.pinot.spi.auth.AuthorizationResult;
+import org.apache.pinot.spi.auth.BasicAuthorizationResultImpl;
+import org.apache.pinot.spi.auth.TableAuthorizationResult;
 import org.apache.pinot.spi.auth.broker.RequesterIdentity;
+import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.eventlistener.query.BrokerQueryEventListenerFactory;
 import org.apache.pinot.spi.query.QueryThreadContext;
+import org.apache.pinot.spi.trace.DefaultRequestContext;
 import org.apache.pinot.spi.trace.RequestContext;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.spi.utils.CommonConstants.Broker.PlannerRuleNames;
 import org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey;
 import org.apache.pinot.spi.utils.CommonConstants.MultiStageQueryRunner;
 import org.apache.pinot.spi.utils.NetUtils;
+import org.apache.pinot.sql.parsers.CalciteSqlParser;
 import org.apache.pinot.sql.parsers.SqlNodeAndOptions;
 import org.mockito.Mockito;
 import org.testng.Assert;
@@ -266,6 +276,81 @@ public class MultiStageBrokerRequestHandlerTest extends QueryEnvironmentTestBase
           streamingDistinctFlushThreshold);
     }
     return newHandler(config);
+  }
+
+  @Test
+  public void testDescribeResultSchemaReturnsColumnNamesAndTypes()
+      throws Exception {
+    MultiStageBrokerRequestHandler handler = newDescribeHandler(new AllowAllAccessControlFactory());
+    String sql = "SELECT col1, col3, col4, ts_timestamp, col5, COUNT(*) AS cnt FROM a GROUP BY 1, 2, 3, 4, 5";
+
+    DataSchema schema = handler.describeResultSchema(sql, CalciteSqlParser.compileToSqlNodeAndOptions(sql), null,
+        new DefaultRequestContext(), null);
+
+    assertEquals(schema.getColumnNames(), new String[]{"col1", "col3", "col4", "ts_timestamp", "col5", "cnt"});
+    assertEquals(schema.getColumnDataTypes(),
+        new DataSchema.ColumnDataType[]{DataSchema.ColumnDataType.STRING, DataSchema.ColumnDataType.INT,
+            DataSchema.ColumnDataType.BIG_DECIMAL, DataSchema.ColumnDataType.TIMESTAMP,
+            DataSchema.ColumnDataType.BOOLEAN, DataSchema.ColumnDataType.LONG});
+  }
+
+  @Test
+  public void testDescribeResultSchemaChecksTableAuthorization()
+      throws Exception {
+    AccessControl denyAll = new AccessControl() {
+      @Override
+      public AuthorizationResult authorize(RequesterIdentity requesterIdentity) {
+        return BasicAuthorizationResultImpl.success();
+      }
+
+      @Override
+      public TableAuthorizationResult authorize(RequesterIdentity requesterIdentity, Set<String> tables) {
+        return new TableAuthorizationResult(tables);
+      }
+    };
+    AccessControlFactory factory = new AccessControlFactory() {
+      @Override
+      public AccessControl create() {
+        return denyAll;
+      }
+    };
+    MultiStageBrokerRequestHandler handler = newDescribeHandler(factory);
+    String sql = "SELECT col1 FROM a";
+
+    try {
+      handler.describeResultSchema(sql, CalciteSqlParser.compileToSqlNodeAndOptions(sql), null,
+          new DefaultRequestContext(), null);
+      Assert.fail("Expected the describe to be denied");
+    } catch (WebApplicationException e) {
+      assertEquals(e.getResponse().getStatus(), 403);
+    }
+  }
+
+  private static MultiStageBrokerRequestHandler newDescribeHandler(AccessControlFactory accessControlFactory)
+      throws Exception {
+    PinotConfiguration config = new PinotConfiguration();
+    config.setProperty(MultiStageQueryRunner.KEY_OF_QUERY_RUNNER_HOSTNAME, "localhost");
+    config.setProperty(MultiStageQueryRunner.KEY_OF_QUERY_RUNNER_PORT, Integer.toString(NetUtils.findOpenPort()));
+    BrokerQueryEventListenerFactory.init(config);
+    BrokerMetrics.register(mock(BrokerMetrics.class));
+    MockRoutingManagerFactory factory = new MockRoutingManagerFactory(1, 2);
+    for (Map.Entry<String, Schema> entry : TABLE_SCHEMAS.entrySet()) {
+      factory.registerTable(entry.getValue(), entry.getKey());
+    }
+    RoutingManager routingManager = factory.buildRoutingManager(null);
+    TableCache tableCache = factory.buildTableCache();
+    WorkerManager workerManager = new WorkerManager("Broker_localhost", "localhost", 3, routingManager);
+    return new MultiStageBrokerRequestHandler(config, "testBrokerId", new BrokerRequestIdGenerator(), routingManager,
+        accessControlFactory, mock(QueryQuotaManager.class), tableCache, mock(MultiStageQueryThrottler.class),
+        mock(FailureDetector.class), ThreadAccountantUtils.getNoOpAccountant(), null, workerManager, workerManager) {
+      @Override
+      public void start() {
+      }
+
+      @Override
+      public void shutDown() {
+      }
+    };
   }
 
   private static MultiStageBrokerRequestHandler newHandler(PinotConfiguration config)

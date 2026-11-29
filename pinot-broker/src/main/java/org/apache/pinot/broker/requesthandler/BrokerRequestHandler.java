@@ -29,6 +29,7 @@ import javax.annotation.concurrent.ThreadSafe;
 import javax.ws.rs.core.HttpHeaders;
 import org.apache.hc.client5.http.io.HttpClientConnectionManager;
 import org.apache.pinot.common.response.BrokerResponse;
+import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.spi.auth.broker.RequesterIdentity;
 import org.apache.pinot.spi.exception.QueryException;
 import org.apache.pinot.spi.trace.RequestContext;
@@ -111,6 +112,19 @@ public interface BrokerRequestHandler {
   default BrokerResponse handleExplainTimeSeriesRequest(String lang, String rawQueryParamString,
       Map<String, String> queryParams) {
     throw new UnsupportedOperationException("Handler does not support Time Series explain requests");
+  }
+
+  /// Compiles a query without executing it and returns the schema of its result. The same authentication and
+  /// table-level authorization checks as [#handleRequest] are applied to the compiled table names, so describing a
+  /// query cannot reveal the schema of a table the requester cannot query. Only the multi-stage engine supports it.
+  ///
+  /// @throws UnsupportedOperationException if the handler cannot describe queries
+  /// @throws javax.ws.rs.WebApplicationException if the requester is not allowed to run the query
+  /// @throws QueryException if the query cannot be compiled
+  default DataSchema describeResultSchema(String sql, SqlNodeAndOptions sqlNodeAndOptions,
+      @Nullable RequesterIdentity requesterIdentity, RequestContext requestContext, @Nullable HttpHeaders httpHeaders)
+      throws Exception {
+    throw new UnsupportedOperationException("Handler does not support describing queries");
   }
 
   Map<Long, String> getRunningQueries();
