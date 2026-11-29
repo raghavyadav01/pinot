@@ -751,6 +751,11 @@ public class QueryOptionsUtils {
     return checkedParseLongPositive(QueryOptionKey.MAX_BYTES_IN_RESULT, maxBytesInResult);
   }
 
+  /// Returns whether the multi-stage broker reduce stage should keep raw external values instead of formatting them.
+  public static boolean isSkipResultFormat(Map<String, String> queryOptions) {
+    return Boolean.parseBoolean(queryOptions.get(QueryOptionKey.SKIP_RESULT_FORMAT));
+  }
+
   @Nullable
   public static Integer getMaxRowsInDistinct(Map<String, String> queryOptions) {
     String maxRowsInDistinct = queryOptions.get(QueryOptionKey.MAX_ROWS_IN_DISTINCT);

@@ -246,6 +246,9 @@ public class BrokerGrpcServer extends PinotQueryBrokerGrpc.PinotQueryBrokerImplB
       return;
     }
 
+    // skipResultFormat is reserved for in-process callers of the request handler
+    sqlNodeAndOptions.getOptions().remove(CommonConstants.Broker.Request.QueryOptionKey.SKIP_RESULT_FORMAT);
+
     /// The MV minion executor sets this request-metadata flag to force-disable materialized-view
     /// rewrite for its materialization query. Apply it as an override AFTER parsing so it cannot be
     /// defeated by an `enableMaterializedViewRewrite` option present in the (user-authored) query

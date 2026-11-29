@@ -154,6 +154,28 @@ public class PinotClientRequestTest {
   }
 
   @Test
+  public void testSkipResultFormatIsStrippedFromRestQueries()
+      throws Exception {
+    AsyncResponse asyncResponse = mock(AsyncResponse.class);
+    Request request = mock(Request.class);
+    when(request.getRequestURL()).thenReturn(new StringBuilder());
+    when(_requestHandler.handleRequest(any(), any(), any(), any(), any()))
+        .thenReturn(BrokerResponseNative.EMPTY_RESULT);
+    _pinotClientRequest.processSqlQueryWithBothEnginesAndCompareResults(
+        "{\"sql\": \"SET skipResultFormat=true; SET maxRowsInResult=5; SELECT * FROM mytable\"}", asyncResponse,
+        request, null);
+
+    ArgumentCaptor<SqlNodeAndOptions> sqlNodeAndOptionsCaptor = ArgumentCaptor.forClass(SqlNodeAndOptions.class);
+    verify(_requestHandler, times(2)).handleRequest(any(), sqlNodeAndOptionsCaptor.capture(), any(), any(), any());
+    for (SqlNodeAndOptions sqlNodeAndOptions : sqlNodeAndOptionsCaptor.getAllValues()) {
+      assertFalse(sqlNodeAndOptions.getOptions()
+          .containsKey(CommonConstants.Broker.Request.QueryOptionKey.SKIP_RESULT_FORMAT));
+      assertEquals(sqlNodeAndOptions.getOptions()
+          .get(CommonConstants.Broker.Request.QueryOptionKey.MAX_ROWS_IN_RESULT), "5");
+    }
+  }
+
+  @Test
   public void testPinotQueryComparisonApiDifferentQuery() throws Exception {
     AsyncResponse asyncResponse = mock(AsyncResponse.class);
     Request request = mock(Request.class);

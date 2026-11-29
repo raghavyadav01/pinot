@@ -1111,6 +1111,12 @@ public class CommonConstants {
         // The size is measured as values are appended; when exceeded the query is aborted with
         // RESULT_SIZE_LIMIT_EXCEEDED. Unset (default) means unbounded.
         public static final String MAX_BYTES_IN_RESULT = "maxBytesInResult";
+        // When true, the multi-stage broker reduce stage keeps the values returned by ColumnDataType#toExternal
+        // (for example Timestamp, BigDecimal, byte[] and primitive arrays) in the result table instead of the
+        // JSON-friendly values produced by ColumnDataType#format. Intended for in-process callers of the broker
+        // request handler only: the REST and gRPC broker endpoints strip this option, and it is rejected together
+        // with getCursor. Ignored by the single-stage engine.
+        public static final String SKIP_RESULT_FORMAT = "skipResultFormat";
 
         // Handle WINDOW Overflow
         public static final String MAX_ROWS_IN_WINDOW = "maxRowsInWindow";

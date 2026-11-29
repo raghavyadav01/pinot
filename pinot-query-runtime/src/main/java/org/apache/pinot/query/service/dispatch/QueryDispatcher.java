@@ -958,6 +958,7 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
     }
     DataSchema resultSchema = new DataSchema(columnNames, columnTypes);
 
+    boolean skipResultFormat = QueryOptionsUtils.isSkipResultFormat(queryOptions);
     ReduceResultCollector collector =
         new ReduceResultCollector(numColumns, QueryOptionsUtils.getMaxRowsInResult(queryOptions),
             QueryOptionsUtils.getMaxBytesInResult(queryOptions));
@@ -970,9 +971,9 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
       while (block.isData()) {
         MseBlock.Data dataBlock = (MseBlock.Data) block;
         if (dataBlock.isSerialized()) {
-          reduceSerialized(dataBlock.asSerialized(), collector, resultFields, columnTypes);
+          reduceSerialized(dataBlock.asSerialized(), collector, resultFields, columnTypes, skipResultFormat);
         } else {
-          reduceRowHeap(dataBlock.asRowHeap(), collector, resultFields, columnTypes);
+          reduceRowHeap(dataBlock.asRowHeap(), collector, resultFields, columnTypes, skipResultFormat);
         }
         if (collector.isLimitExceeded()) {
           break;
@@ -1025,24 +1026,24 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
   }
 
   private static void reduceSerialized(SerializedDataBlock block, ReduceResultCollector collector,
-      PairList<Integer, String> resultFields, ColumnDataType[] columnTypes) {
+      PairList<Integer, String> resultFields, ColumnDataType[] columnTypes, boolean skipResultFormat) {
     DataBlock dataBlock = block.getDataBlock();
     if (dataBlock.getNumberOfRows() > 0) {
       List<Object[]> rawRows = DataBlockExtractUtils.extractRows(dataBlock);
-      toExternalList(collector, resultFields, columnTypes, rawRows);
+      toExternalList(collector, resultFields, columnTypes, rawRows, skipResultFormat);
     }
   }
 
   private static void reduceRowHeap(RowHeapDataBlock block, ReduceResultCollector collector,
-      PairList<Integer, String> resultFields, ColumnDataType[] columnTypes) {
+      PairList<Integer, String> resultFields, ColumnDataType[] columnTypes, boolean skipResultFormat) {
     List<Object[]> rows = block.getRows();
     if (!rows.isEmpty()) {
-      toExternalList(collector, resultFields, columnTypes, rows);
+      toExternalList(collector, resultFields, columnTypes, rows, skipResultFormat);
     }
   }
 
   private static void toExternalList(ReduceResultCollector collector, PairList<Integer, String> resultFields,
-      ColumnDataType[] columnTypes, List<Object[]> rows) {
+      ColumnDataType[] columnTypes, List<Object[]> rows, boolean skipResultFormat) {
     int numColumns = columnTypes.length;
     collector.ensureCapacity(rows.size());
     for (Object[] rawRow : rows) {
@@ -1054,7 +1055,8 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
         Object rawValue = rawRow[resultFields.get(i).getKey()];
         if (rawValue != null) {
           ColumnDataType dataType = columnTypes[i];
-          row[i] = dataType.format(dataType.toExternal(rawValue));
+          Object externalValue = dataType.toExternal(rawValue);
+          row[i] = skipResultFormat ? externalValue : dataType.format(externalValue);
         }
       }
       if (!collector.addRow(row)) {

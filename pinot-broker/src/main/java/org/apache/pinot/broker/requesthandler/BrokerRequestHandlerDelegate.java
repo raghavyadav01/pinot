@@ -125,6 +125,12 @@ public class BrokerRequestHandlerDelegate implements BrokerRequestHandler {
       }
     }
 
+    if (QueryOptionsUtils.isSkipResultFormat(sqlNodeAndOptions.getOptions())
+        && QueryOptionsUtils.isGetCursor(sqlNodeAndOptions.getOptions())) {
+      return new BrokerResponseNative(QueryErrorCode.QUERY_VALIDATION,
+          "Query option skipResultFormat cannot be combined with getCursor");
+    }
+
     BaseBrokerRequestHandler requestHandler = _singleStageBrokerRequestHandler;
     if (QueryOptionsUtils.isUseMultistageEngine(sqlNodeAndOptions.getOptions())) {
       if (_multiStageBrokerRequestHandler != null) {

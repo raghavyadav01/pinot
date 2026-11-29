@@ -670,6 +670,8 @@ public class PinotClientRequest {
       QueryErrorCode errorCode = QueryErrorCode.fromThrowable(e, QueryErrorCode.SQL_PARSING);
       return new BrokerResponseNative(errorCode, e.getMessage());
     }
+    // skipResultFormat is reserved for in-process callers of the request handler
+    sqlNodeAndOptions.getOptions().remove(Request.QueryOptionKey.SKIP_RESULT_FORMAT);
     if (forceUseMultiStage) {
       sqlNodeAndOptions.setExtraOptions(Map.of(Request.QueryOptionKey.USE_MULTISTAGE_ENGINE, "true"));
     }
