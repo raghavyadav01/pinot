@@ -52,6 +52,13 @@ public interface QueryExecutor {
     return new PinotConfiguration();
   }
 
+  /// Returns whether a server-side segment serving gate checks the scans of this executor. A caller that cancels a
+  /// streamed execution because it stopped consuming it can then wait for the execution to unwind, so that the gate
+  /// still acknowledges the cut short scans (see [ResultsBlockStreamer#isTerminated]).
+  default boolean hasServingGate() {
+    return false;
+  }
+
   /// Starts the query executor.
   ///
   /// Should be called only once after query executor gets initialized but before calling any other method.

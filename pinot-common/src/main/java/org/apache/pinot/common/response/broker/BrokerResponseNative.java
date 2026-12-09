@@ -54,6 +54,7 @@ import org.apache.pinot.spi.utils.JsonUtils;
     "realtimeSystemActivitiesCpuTimeNs", "offlineResponseSerializationCpuTimeNs",
     "realtimeResponseSerializationCpuTimeNs", "offlineTotalCpuTimeNs", "realtimeTotalCpuTimeNs",
     "explainPlanNumEmptyFilterSegments", "explainPlanNumMatchAllFilterSegments", "traceInfo", "tablesQueried",
+    "servingAcks",
     "offlineThreadMemAllocatedBytes", "realtimeThreadMemAllocatedBytes", "offlineResponseSerMemAllocatedBytes",
     "realtimeResponseSerMemAllocatedBytes", "offlineTotalMemAllocatedBytes", "realtimeTotalMemAllocatedBytes", "pools",
     "rlsFiltersApplied", "approximatedResult", "groupsTrimmed", "materializedViewQueried", "serverStats"
@@ -121,6 +122,7 @@ public class BrokerResponseNative implements BrokerResponse {
   private long _explainPlanNumMatchAllFilterSegments = 0L;
   private Map<String, String> _traceInfo = new HashMap<>();
   private Set<String> _tablesQueried = Set.of();
+  private List<String> _servingAcks = List.of();
 
   private Set<Integer> _pools = Set.of();
   private boolean _rlsFiltersApplied = false;
@@ -679,6 +681,19 @@ public class BrokerResponseNative implements BrokerResponse {
   @Override
   public boolean getRLSFiltersApplied() {
     return _rlsFiltersApplied;
+  }
+
+  /// Acknowledgements returned by server-side segment serving gates, one per table scan that returned one (identical
+  /// acks are reported once).
+  @JsonProperty("servingAcks")
+  @JsonInclude(JsonInclude.Include.NON_EMPTY)
+  public List<String> getServingAcks() {
+    return _servingAcks;
+  }
+
+  @JsonProperty("servingAcks")
+  public void setServingAcks(List<String> servingAcks) {
+    _servingAcks = servingAcks;
   }
 
   @JsonProperty("approximatedResult")

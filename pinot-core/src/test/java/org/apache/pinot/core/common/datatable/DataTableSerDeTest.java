@@ -165,6 +165,23 @@ public class DataTableSerDeTest {
   }
 
   @Test(dataProvider = "versionProvider")
+  public void testServingAckAndDeniedErrorRoundTrip(int dataTableVersion)
+      throws IOException {
+    DataTableBuilderFactory.setDataTableVersion(dataTableVersion);
+    String ack = "scan-1:remainingMs=8000";
+
+    DataTable dataTable = DataTableBuilderFactory.getEmptyDataTable();
+    dataTable.getMetadata().put(MetadataKey.SERVING_ACK.getName(), ack);
+    DataTable newDataTable = DataTableFactory.getDataTable(dataTable.toBytes());
+    assertEquals(newDataTable.getMetadata().get(MetadataKey.SERVING_ACK.getName()), ack);
+
+    DataTable deniedDataTable = DataTableBuilderFactory.getEmptyDataTable();
+    deniedDataTable.addException(QueryErrorCode.SERVING_DENIED, "VIEW_MISMATCH: denied");
+    newDataTable = DataTableFactory.getDataTable(deniedDataTable.toBytes());
+    assertEquals(newDataTable.getExceptions().get(QueryErrorCode.SERVING_DENIED.getId()), "VIEW_MISMATCH: denied");
+  }
+
+  @Test(dataProvider = "versionProvider")
   public void testEmptyValues(int dataTableVersion)
       throws IOException {
     DataTableBuilderFactory.setDataTableVersion(dataTableVersion);

@@ -92,6 +92,11 @@ public final class EmptyTableExecutionInfo implements TableExecutionInfo {
   }
 
   @Override
+  public List<SingleTableExecutionInfo> getTableExecutionInfos() {
+    return List.of();
+  }
+
+  @Override
   public List<String> getNotAcquiredSegments() {
     return List.of();
   }

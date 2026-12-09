@@ -78,6 +78,10 @@ public interface TableExecutionInfo {
   /// @return A list of segments that are not acquired
   List<String> getNotAcquiredSegments();
 
+  /// Returns the execution info of each physical table scanned: the table itself, the physical tables of a logical
+  /// table, or none for a table that is not set up on the server.
+  List<SingleTableExecutionInfo> getTableExecutionInfos();
+
   /// Get the list of segments that are missing.
   /// @return A list of segments that are missing
   List<String> getMissingSegments();

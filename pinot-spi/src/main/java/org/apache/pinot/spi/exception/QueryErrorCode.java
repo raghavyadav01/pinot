@@ -49,6 +49,8 @@ public enum QueryErrorCode {
   SERVER_RESOURCE_LIMIT_EXCEEDED(245, "ServerResourceLimitExceededError", Response.Status.SERVICE_UNAVAILABLE),
   QUERY_SCAN_LIMIT_EXCEEDED(246, "QueryScanLimitExceededError", Response.Status.BAD_REQUEST),
   EXECUTION_TIMEOUT(250, "ExecutionTimeoutError", Response.Status.REQUEST_TIMEOUT),
+  /// A server-side segment serving gate refused to admit a scan, or to emit its data.
+  SERVING_DENIED(260, "ServingDeniedError", Response.Status.SERVICE_UNAVAILABLE),
   BROKER_SEGMENT_UNAVAILABLE(305, "", Response.Status.SERVICE_UNAVAILABLE),
   BROKER_TIMEOUT(400, "BrokerTimeoutError", Response.Status.REQUEST_TIMEOUT),
   BROKER_RESOURCE_MISSING(410, "BrokerResourceMissingError", Response.Status.SERVICE_UNAVAILABLE),

@@ -22,6 +22,8 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -32,6 +34,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.annotation.Nullable;
 import org.apache.pinot.common.datatable.DataTable;
@@ -97,7 +100,18 @@ public class LeafOperator extends MultiStageOperator implements ExplainableOpera
   private final String _tableName;
   private final StatMap<StatKey> _statMap = new StatMap<>(StatKey.class);
   private final AtomicReference<ErrorMseBlock> _errorBlock = new AtomicReference<>();
-  private final ResultsBlockStreamer _resultsBlockStreamer = this::addResultsBlock;
+  private final ResultsBlockStreamer _resultsBlockStreamer = new ResultsBlockStreamer() {
+    @Override
+    public void send(BaseResultsBlock block)
+        throws Exception {
+      addResultsBlock(block);
+    }
+
+    @Override
+    public boolean isTerminated() {
+      return _terminated;
+    }
+  };
   @Nullable
   private final MultiStageQueryStats _pipelineBreakerStats;
 
@@ -107,6 +121,13 @@ public class LeafOperator extends MultiStageOperator implements ExplainableOpera
 
   @Nullable
   private volatile Future<?> _executionFuture;
+  // Counted down when the single-stage execution has ended and its stats (including serving acks) are merged, or when
+  // it is cancelled before it starts
+  @VisibleForTesting
+  final CountDownLatch _executionDone = new CountDownLatch(1);
+  // The execution is claimed either by its task, which then runs it, or on cancellation before it starts (see
+  // cancelSseTasks()), so that _executionDone is counted down even for a task that never runs
+  private final AtomicBoolean _executionClaimed = new AtomicBoolean();
   private volatile boolean _terminated;
 
   public LeafOperator(OpChainExecutionContext context, List<ServerQueryRequest> requests, DataSchema dataSchema,
@@ -188,12 +209,14 @@ public class LeafOperator extends MultiStageOperator implements ExplainableOpera
 
   @Override
   protected MseBlock getNextBlock() {
+    if (_isEarlyTerminated) {
+      // earlyTerminate() cancelled the execution, if it had started; one that has not started is not started
+      terminateAndClearResultsBlocks();
+      awaitCancelledExecution();
+      return SuccessMseBlock.INSTANCE;
+    }
     if (_executionFuture == null) {
       _executionFuture = startExecution();
-    }
-    if (_isEarlyTerminated) {
-      terminateAndClearResultsBlocks();
-      return SuccessMseBlock.INSTANCE;
     }
     BaseResultsBlock resultsBlock;
     try {
@@ -322,6 +345,22 @@ public class LeafOperator extends MultiStageOperator implements ExplainableOpera
     cancelSseTasks();
   }
 
+  /// With a serving gate, waits for the cancelled single-stage execution to unwind, so that the acks of its cut short
+  /// scans (see [ResultsBlockStreamer#isTerminated]) are merged into the stats before this operator returns its end of
+  /// stream. The execution was interrupted, so the wait is short; it is bounded by the deadline anyway.
+  private void awaitCancelledExecution() {
+    if (_executionFuture == null || !_queryExecutor.hasServingGate()) {
+      return;
+    }
+    try {
+      if (!_executionDone.await(_context.getPassiveDeadlineMs() - System.currentTimeMillis(), TimeUnit.MILLISECONDS)) {
+        LOGGER.warn("Cancelled leaf stage did not end before the deadline, its serving acks are dropped");
+      }
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    }
+  }
+
   /// Stops the single-stage tasks feeding this operator and drains the blocks they have already queued. Routed
   /// through the release hook rather than through separate `close()`/`cancel()` overrides so that it runs on every
   /// termination path by construction, and so a failure here cannot abort the rest of the teardown.
@@ -340,6 +379,10 @@ public class LeafOperator extends MultiStageOperator implements ExplainableOpera
     terminateAndClearResultsBlocks();
     Future<?> executionFuture = _executionFuture;
     if (executionFuture != null) {
+      if (_executionClaimed.compareAndSet(false, true)) {
+        // Cancelled before it started: it will not run
+        _executionDone.countDown();
+      }
       executionFuture.cancel(true);
     }
   }
@@ -467,6 +510,10 @@ public class LeafOperator extends MultiStageOperator implements ExplainableOpera
         case EARLY_TERMINATION_REASON:
           mergeEarlyTerminationReason(entry.getValue());
           break;
+        case SERVING_ACK:
+          // One ack per scan, joined with '\n' by the server
+          _statMap.merge(StatKey.SERVING_ACKS, new LinkedHashSet<>(Arrays.asList(entry.getValue().split("\n"))));
+          break;
         case SORTED:
           break;
         default:
@@ -511,6 +558,9 @@ public class LeafOperator extends MultiStageOperator implements ExplainableOpera
 
   private Future<?> startExecution() {
     return _executorService.submit(() -> {
+      if (!_executionClaimed.compareAndSet(false, true)) {
+        return;
+      }
       try {
         execute();
       } catch (Exception e) {
@@ -526,6 +576,8 @@ public class LeafOperator extends MultiStageOperator implements ExplainableOpera
           if (!(e instanceof EarlyTerminationException)) {
             LOGGER.warn("Failed to add the last results block", e);
           }
+        } finally {
+          _executionDone.countDown();
         }
       }
     });
@@ -543,9 +595,17 @@ public class LeafOperator extends MultiStageOperator implements ExplainableOpera
       //  In order to interrupt the execution in case of error, we could different mechanisms like throwing in the
       //  future, or using a shared volatile variable.
       CountDownLatch latch = new CountDownLatch(2);
+      // Each request is claimed either by its task, which then runs it, or on cancellation before it starts, so that
+      // a cancelled execution can wait for the requests that did start (see awaitCancelledExecution())
+      AtomicBoolean[] claimed = {new AtomicBoolean(), new AtomicBoolean()};
+      CountDownLatch requestsEnded = new CountDownLatch(2);
       for (int i = 0; i < 2; i++) {
         ServerQueryRequest request = _requests.get(i);
+        AtomicBoolean requestClaimed = claimed[i];
         futures[i] = _executorService.submit(() -> {
+          if (!requestClaimed.compareAndSet(false, true)) {
+            return;
+          }
           try {
             // Drain the latch when receiving exception block and not wait for the other thread to finish
             executeOneRequest(request, latch::countDown);
@@ -554,6 +614,7 @@ public class LeafOperator extends MultiStageOperator implements ExplainableOpera
             LOGGER.error("Caught exception while executing leaf stage on hybrid table", t);
           } finally {
             latch.countDown();
+            requestsEnded.countDown();
           }
         });
       }
@@ -564,8 +625,19 @@ public class LeafOperator extends MultiStageOperator implements ExplainableOpera
       } catch (InterruptedException e) {
         setErrorBlock(CANCELLED_BLOCK);
       } finally {
-        for (Future<?> future : futures) {
-          future.cancel(true);
+        for (int i = 0; i < 2; i++) {
+          if (claimed[i].compareAndSet(false, true)) {
+            requestsEnded.countDown();
+          }
+          futures[i].cancel(true);
+        }
+        if (_queryExecutor.hasServingGate()) {
+          // Let the cancelled requests finish, so that their serving acks are merged before the execution ends
+          try {
+            requestsEnded.await(_context.getPassiveDeadlineMs() - System.currentTimeMillis(), TimeUnit.MILLISECONDS);
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+          }
         }
       }
     }
@@ -847,7 +919,11 @@ public class LeafOperator extends MultiStageOperator implements ExplainableOpera
     DIRECT_REMOTE_ACCESS_BYTES(StatMap.Type.LONG),
     /// Whether a function that can answer exactly returned an approximate final result, when the leaf returns final
     /// results.
-    APPROXIMATED_RESULT(StatMap.Type.BOOLEAN);
+    APPROXIMATED_RESULT(StatMap.Type.BOOLEAN),
+    /// Acknowledgements returned by a server-side segment serving gate for the scans of this stage, one per admitted
+    /// scan that returned an ack. Also reported at the top level of the broker response.
+    SERVING_ACKS(StatMap.Type.STRING_SET);
+
     // IMPORTANT: When adding new StatKeys, make sure to either create the same key in BrokerResponseNativeV2.StatKey or
     //  call the constructor that accepts a String as last argument and set it to null.
     //  Otherwise the constructor will fail with an IllegalArgumentException which will not be caught and will

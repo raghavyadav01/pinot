@@ -181,6 +181,7 @@ const queryErrorCodeMap = {
   240: "QuerySchedulingTimeoutError",
   245: "ServerResourceLimitExceededError",
   250: "ExecutionTimeoutError",
+  260: "ServingDeniedError",
   305: "",
   400: "BrokerTimeoutError",
   410: "BrokerResourceMissingError",

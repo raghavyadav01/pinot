@@ -27,4 +27,10 @@ public interface ResultsBlockStreamer {
   /// Sends the results block.
   void send(BaseResultsBlock block)
       throws Exception;
+
+  /// Returns whether the consumer stopped accepting blocks before the end of the results, e.g. a multi-stage leaf
+  /// stage whose LIMIT is reached. An execution that ends after that was cut short by its consumer.
+  default boolean isTerminated() {
+    return false;
+  }
 }

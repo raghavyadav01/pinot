@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.core.query.reduce;
 
+import java.util.List;
 import org.apache.pinot.common.datatable.DataTable;
 import org.apache.pinot.common.datatable.DataTable.MetadataKey;
 import org.apache.pinot.common.metrics.BrokerMetrics;
@@ -212,5 +213,26 @@ public class ExecutionStatsAggregatorTest {
     DataTable merged = emptyServerTable();
     aggregator.setStatsOnMergedDataTable(merged);
     assertEquals(merged.getMetadata().get(MetadataKey.APPROXIMATED_RESULT.getName()), "true");
+  }
+
+  /// The single-stage broker response lists the serving acks of every server, one per table scan; identical acks are
+  /// listed once, as in the multi-stage engine.
+  @Test
+  public void testServingAcksAreCollectedAndRoundTrip() {
+    DataTable logicalTable = emptyServerTable();
+    logicalTable.getMetadata().put(MetadataKey.SERVING_ACK.getName(), "ack-1\nack-2");
+    DataTable physicalTable = emptyServerTable();
+    physicalTable.getMetadata().put(MetadataKey.SERVING_ACK.getName(), "ack-3\nack-1");
+    ExecutionStatsAggregator aggregator = new ExecutionStatsAggregator(false);
+    aggregator.aggregate(SERVER, logicalTable);
+    aggregator.aggregate(SERVER, emptyServerTable());
+    aggregator.aggregate(SERVER, physicalTable);
+    BrokerResponseNative response = new BrokerResponseNative();
+    aggregator.setStats("testTable", response, mock(BrokerMetrics.class));
+    assertEquals(response.getServingAcks(), List.of("ack-1", "ack-2", "ack-3"));
+
+    DataTable merged = emptyServerTable();
+    aggregator.setStatsOnMergedDataTable(merged);
+    assertEquals(merged.getMetadata().get(MetadataKey.SERVING_ACK.getName()), "ack-1\nack-2\nack-3");
   }
 }

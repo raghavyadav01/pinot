@@ -174,6 +174,11 @@ public class LogicalTableExecutionInfo implements TableExecutionInfo {
   }
 
   @Override
+  public List<SingleTableExecutionInfo> getTableExecutionInfos() {
+    return _tableExecutionInfos;
+  }
+
+  @Override
   public Schema getSchema() {
     // TODO: Return the schema of the logical table
     return _tableExecutionInfos.get(0).getSchema();

@@ -29,6 +29,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.StringJoiner;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -76,6 +77,9 @@ import org.apache.pinot.core.query.request.context.ExplainMode;
 import org.apache.pinot.core.query.request.context.QueryContext;
 import org.apache.pinot.core.query.request.context.TimerContext;
 import org.apache.pinot.core.query.request.context.utils.QueryContextConverterUtils;
+import org.apache.pinot.core.query.serving.SegmentServingGate;
+import org.apache.pinot.core.query.serving.ServingDeniedException;
+import org.apache.pinot.core.query.serving.ServingToken;
 import org.apache.pinot.core.query.utils.idset.IdSet;
 import org.apache.pinot.core.util.trace.TraceContext;
 import org.apache.pinot.segment.local.data.manager.SegmentDataManager;
@@ -124,6 +128,10 @@ public class ServerQueryExecutorV1Impl implements QueryExecutor {
       }));
 
   public static final String ENABLE_PREFETCH = "enable.prefetch";
+  /// Class name of the [SegmentServingGate] to use (default: allow all).
+  public static final String SERVING_GATE_CLASS = "serving.gate.class";
+  /// Prefix of the configs passed to the [SegmentServingGate] on init.
+  public static final String SERVING_GATE_CONFIG_PREFIX = "serving.gate";
 
   private static final Logger LOGGER = LoggerFactory.getLogger(ServerQueryExecutorV1Impl.class);
   // Listed in DeleteStatement.CROSS_TABLE_FUNCTIONS: a DELETE predicate must not call this function
@@ -136,6 +144,7 @@ public class ServerQueryExecutorV1Impl implements QueryExecutor {
   private PinotConfiguration _config;
   private long _defaultTimeoutMs;
   private boolean _enablePrefetch;
+  private SegmentServingGate _servingGate = SegmentServingGate.ALLOW_ALL;
 
   @Override
   public synchronized void init(PinotConfiguration config, InstanceDataManager instanceDataManager,
@@ -156,6 +165,17 @@ public class ServerQueryExecutorV1Impl implements QueryExecutor {
     _planMaker.init(config);
     _defaultTimeoutMs = config.getProperty(Server.TIMEOUT, Server.DEFAULT_QUERY_EXECUTOR_TIMEOUT_MS);
     _enablePrefetch = Boolean.parseBoolean(config.getProperty(ENABLE_PREFETCH));
+    String servingGateClass = config.getProperty(SERVING_GATE_CLASS);
+    if (StringUtils.isNotEmpty(servingGateClass)) {
+      LOGGER.info("Trying to build SegmentServingGate with class: {}", servingGateClass);
+      try {
+        _servingGate = PluginManager.get().createInstance(servingGateClass);
+      } catch (Exception e) {
+        throw new RuntimeException("Caught exception while creating SegmentServingGate with class: " + servingGateClass,
+            e);
+      }
+      _servingGate.init(config.subset(SERVING_GATE_CONFIG_PREFIX), instanceDataManager);
+    }
     LOGGER.info("Initialized query executor with defaultTimeoutMs: {}, enablePrefetch: {}", _defaultTimeoutMs,
         _enablePrefetch);
   }
@@ -177,6 +197,7 @@ public class ServerQueryExecutorV1Impl implements QueryExecutor {
 
   @Override
   public synchronized void shutDown() {
+    _servingGate.shutDown();
     LOGGER.info("Query executor shut down");
   }
 
@@ -184,6 +205,16 @@ public class ServerQueryExecutorV1Impl implements QueryExecutor {
   public InstanceResponseBlock execute(ServerQueryRequest queryRequest, ExecutorService executorService,
       @Nullable ResultsBlockStreamer streamer) {
     return execute(queryRequest, executorService, streamer, null);
+  }
+
+  @Override
+  public boolean hasServingGate() {
+    return _servingGate != SegmentServingGate.ALLOW_ALL;
+  }
+
+  @VisibleForTesting
+  void setServingGate(SegmentServingGate servingGate) {
+    _servingGate = servingGate;
   }
 
   @Override
@@ -228,19 +259,139 @@ public class ServerQueryExecutorV1Impl implements QueryExecutor {
   private InstanceResponseBlock executeWithTrace(ServerQueryRequest queryRequest, ExecutorService executorService,
       @Nullable ResultsBlockStreamer streamer, @Nullable PlanMaker planMakerOverride) {
     if (!queryRequest.isEnableTrace()) {
-      return executeInternal(queryRequest, executorService, streamer, planMakerOverride);
+      return executeWithServingGate(queryRequest, executorService, streamer, planMakerOverride);
     }
     Tracer tracer = Tracing.getTracer();
     tracer.register();
     try {
-      return executeInternal(queryRequest, executorService, streamer, planMakerOverride);
+      return executeWithServingGate(queryRequest, executorService, streamer, planMakerOverride);
     } finally {
       tracer.unregister();
     }
   }
 
+  /// Executes the query with the serving gate: the gate admits each table scan, checks every streamed block and the
+  /// final response, acknowledges a successful or cut short scan, and every admitted scan is released before
+  /// returning.
+  private InstanceResponseBlock executeWithServingGate(ServerQueryRequest queryRequest,
+      ExecutorService executorService, @Nullable ResultsBlockStreamer streamer, @Nullable PlanMaker planMakerOverride) {
+    if (_servingGate == SegmentServingGate.ALLOW_ALL) {
+      return executeInternal(queryRequest, executorService, streamer, planMakerOverride, null);
+    }
+    // Filled by the admission, before any block is streamed
+    List<ServingToken> servingTokens = new ArrayList<>(1);
+    ResultsBlockStreamer gatedStreamer = null;
+    if (streamer != null) {
+      gatedStreamer = block -> {
+        for (ServingToken servingToken : servingTokens) {
+          try {
+            _servingGate.checkEmit(servingToken);
+          } catch (ServingDeniedException e) {
+            throw e;
+          } catch (Exception e) {
+            throw servingGateFailure(e);
+          }
+        }
+        streamer.send(block);
+      };
+    }
+    try {
+      InstanceResponseBlock response =
+          executeInternal(queryRequest, executorService, gatedStreamer, planMakerOverride, servingTokens);
+      return finishServing(response, servingTokens, streamer != null && streamer.isTerminated());
+    } finally {
+      for (ServingToken servingToken : servingTokens) {
+        try {
+          _servingGate.release(servingToken);
+        } catch (Exception e) {
+          LOGGER.error("Caught exception while releasing a scan with the serving gate", e);
+        }
+      }
+    }
+  }
+
+  /// Admits every table scan with the serving gate and adds the tokens to `servingTokens` (the caller releases them).
+  private void admitScans(TableExecutionInfo executionInfo, long requestId, long queryArrivalTimeMs,
+      List<ServingToken> servingTokens)
+      throws ServingDeniedException {
+    for (SingleTableExecutionInfo tableExecutionInfo : executionInfo.getTableExecutionInfos()) {
+      ServingToken servingToken;
+      try {
+        servingToken = _servingGate.checkAdmission(tableExecutionInfo.getTableDataManager().getTableName(),
+            tableExecutionInfo.getRequestedSegments(), tableExecutionInfo.getIndexSegments(), requestId,
+            queryArrivalTimeMs);
+      } catch (ServingDeniedException e) {
+        throw e;
+      } catch (Exception e) {
+        throw servingGateFailure(e);
+      }
+      servingTokens.add(servingToken);
+    }
+  }
+
+  /// Turns an unexpected serving gate failure into a denial with a fixed message: the detail stays in the server log,
+  /// since it may carry gate internals.
+  private ServingDeniedException servingGateFailure(Exception e) {
+    LOGGER.error("Caught exception from the serving gate", e);
+    return new ServingDeniedException("Serving gate failed on: " + _instanceDataManager.getInstanceId());
+  }
+
+  /// Finishes the admitted scans of a response.
+  ///
+  /// When the consumer cut the streamed scans short (e.g. a multi-stage leaf stage whose LIMIT is reached, which
+  /// cancels the execution), the response is not consumed: the gate acks the scans as cut short, without a final
+  /// emission check, whatever error the cancellation left in the response. Every block emitted before was checked. The
+  /// consumer state is read after the execution, so a scan that completed just before its consumer stopped is also
+  /// acked as cut short; no block reached the consumer unchecked either way.
+  ///
+  /// Otherwise the final emission check runs on every response, including a metadata-only one (the final response of
+  /// a streamed scan) and one that carries exceptions (e.g. missing segments), and only a response without exceptions
+  /// gets the acks. On a denial, or when the gate fails, the data is dropped and only the metadata, the exceptions and
+  /// a `SERVING_DENIED` error are returned.
+  private InstanceResponseBlock finishServing(InstanceResponseBlock response, List<ServingToken> servingTokens,
+      boolean cutShort) {
+    if (servingTokens.isEmpty()) {
+      return response;
+    }
+    String acks = null;
+    try {
+      if (!cutShort) {
+        for (ServingToken servingToken : servingTokens) {
+          _servingGate.checkEmit(servingToken);
+        }
+      }
+      if (cutShort || response.getExceptions().isEmpty()) {
+        StringJoiner ackJoiner = new StringJoiner("\n");
+        for (ServingToken servingToken : servingTokens) {
+          String ack = _servingGate.ack(servingToken, cutShort);
+          if (ack != null) {
+            ackJoiner.add(ack);
+          }
+        }
+        if (ackJoiner.length() > 0) {
+          acks = ackJoiner.toString();
+        }
+      }
+    } catch (ServingDeniedException e) {
+      return deniedResponse(response, e.getMessage());
+    } catch (Exception e) {
+      return deniedResponse(response, servingGateFailure(e).getMessage());
+    }
+    if (acks != null) {
+      response.addMetadata(MetadataKey.SERVING_ACK.getName(), acks);
+    }
+    return response;
+  }
+
+  private static InstanceResponseBlock deniedResponse(InstanceResponseBlock response, String message) {
+    InstanceResponseBlock deniedResponse = response.toMetadataOnlyResponseBlock();
+    deniedResponse.addException(QueryErrorCode.SERVING_DENIED, message);
+    return deniedResponse;
+  }
+
   private InstanceResponseBlock executeInternal(ServerQueryRequest queryRequest, ExecutorService executorService,
-      @Nullable ResultsBlockStreamer streamer, @Nullable PlanMaker planMakerOverride) {
+      @Nullable ResultsBlockStreamer streamer, @Nullable PlanMaker planMakerOverride,
+      @Nullable List<ServingToken> servingTokens) {
     TimerContext timerContext = queryRequest.getTimerContext();
     TimerContext.Timer schedulerWaitTimer = timerContext.getPhaseTimer(ServerQueryPhase.SCHEDULER_WAIT);
     if (schedulerWaitTimer != null) {
@@ -322,6 +473,9 @@ public class ServerQueryExecutorV1Impl implements QueryExecutor {
 
     InstanceResponseBlock instanceResponse = null;
     try {
+      if (servingTokens != null) {
+        admitScans(executionInfo, requestId, queryArrivalTimeMs, servingTokens);
+      }
       if (executionInfo instanceof LogicalTableExecutionInfo logicalTableExecutionInfo) {
         logicalTableExecutionInfo.applyRowFilters(queryContext);
       } else if (queryContext.getRowFilterExpression() != null && executionInfo instanceof SingleTableExecutionInfo
@@ -338,6 +492,7 @@ public class ServerQueryExecutorV1Impl implements QueryExecutor {
       _serverMetrics.addMeteredTableValue(tableNameWithType, ServerMeter.QUERY_EXECUTION_EXCEPTIONS, 1);
       instanceResponse = new InstanceResponseBlock();
       // Do not log verbose error for BadQueryRequestException and QueryCancelledException.
+      // A ServingDeniedException (thrown by the serving gate at admission) is a QueryException and handled as such.
       if (e instanceof QueryCancelledException) {
         if (LOGGER.isDebugEnabled()) {
           LOGGER.debug("Cancelled while processing requestId: {}", requestId, e);

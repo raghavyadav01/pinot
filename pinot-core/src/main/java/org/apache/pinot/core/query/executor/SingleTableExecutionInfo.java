@@ -59,6 +59,8 @@ public class SingleTableExecutionInfo implements TableExecutionInfo {
   private final List<String> _segmentsToQuery;
   private final List<String> _optionalSegments;
   private final List<String> _notAcquiredSegments;
+  // Number of optional segments requested by the broker: the server may append newly added segments after them
+  private final int _numRequestedOptionalSegments;
 
   /// Creates the execution info of the given table, acquiring the segments to query.
   ///
@@ -79,6 +81,7 @@ public class SingleTableExecutionInfo implements TableExecutionInfo {
       }
       throw new TableNotFoundException(tableNameWithType);
     }
+    int numRequestedOptionalSegments = optionalSegments != null ? optionalSegments.size() : 0;
 
     List<String> notAcquiredSegments = new ArrayList<>();
     List<SegmentDataManager> segmentDataManagers;
@@ -127,7 +130,7 @@ public class SingleTableExecutionInfo implements TableExecutionInfo {
     }
 
     return new SingleTableExecutionInfo(tableDataManager, segmentDataManagers, indexSegments, providedSegmentContexts,
-        segmentsToQuery, optionalSegments, notAcquiredSegments);
+        segmentsToQuery, optionalSegments, notAcquiredSegments, numRequestedOptionalSegments);
   }
 
   // A SegmentDataManager may expose more than one IndexSegment (e.g. DuoSegmentDataManager during a commit window,
@@ -146,7 +149,8 @@ public class SingleTableExecutionInfo implements TableExecutionInfo {
 
   private SingleTableExecutionInfo(TableDataManager tableDataManager, List<SegmentDataManager> segmentDataManagers,
       List<IndexSegment> indexSegments, Map<IndexSegment, SegmentContext> providedSegmentContexts,
-      List<String> segmentsToQuery, List<String> optionalSegments, List<String> notAcquiredSegments) {
+      List<String> segmentsToQuery, List<String> optionalSegments, List<String> notAcquiredSegments,
+      int numRequestedOptionalSegments) {
     _tableDataManager = tableDataManager;
     _segmentDataManagers = segmentDataManagers;
     _indexSegments = indexSegments;
@@ -154,6 +158,18 @@ public class SingleTableExecutionInfo implements TableExecutionInfo {
     _segmentsToQuery = segmentsToQuery;
     _optionalSegments = optionalSegments;
     _notAcquiredSegments = notAcquiredSegments;
+    _numRequestedOptionalSegments = numRequestedOptionalSegments;
+  }
+
+  /// Returns the segments requested by the broker (mandatory and optional), excluding segments added by the server.
+  /// Builds a new list on each call.
+  public List<String> getRequestedSegments() {
+    List<String> requestedSegments = new ArrayList<>(_segmentsToQuery.size() + _numRequestedOptionalSegments);
+    requestedSegments.addAll(_segmentsToQuery);
+    if (_numRequestedOptionalSegments > 0) {
+      requestedSegments.addAll(_optionalSegments.subList(0, _numRequestedOptionalSegments));
+    }
+    return requestedSegments;
   }
 
   public TableDataManager getTableDataManager() {
@@ -207,6 +223,11 @@ public class SingleTableExecutionInfo implements TableExecutionInfo {
   @Override
   public List<SegmentDataManager> getSegmentDataManagers() {
     return _segmentDataManagers;
+  }
+
+  @Override
+  public List<SingleTableExecutionInfo> getTableExecutionInfos() {
+    return List.of(this);
   }
 
   @Override

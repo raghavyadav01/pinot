@@ -26,10 +26,14 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.PriorityQueue;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.annotation.Nullable;
 import org.apache.pinot.common.datatable.DataTable;
@@ -61,6 +65,7 @@ import org.apache.pinot.query.runtime.plan.OpChainExecutionContext;
 import org.apache.pinot.query.runtime.plan.pipeline.PipelineBreakerOperator;
 import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.apache.pinot.spi.utils.JsonUtils;
+import org.apache.pinot.util.TestUtils;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 import org.testng.annotations.AfterClass;
@@ -458,6 +463,49 @@ public class LeafOperatorTest {
     verify(operator).cancelSseTasks();
   }
 
+  /// An execution cancelled before its task runs never runs, and counts as ended, so that an early terminated leaf
+  /// does not wait for it (see `awaitCancelledExecution()`).
+  @Test(timeOut = 30_000)
+  public void executionCancelledBeforeItRunsCountsAsEnded()
+      throws Exception {
+    DataSchema schema = new DataSchema(new String[]{"intCol"}, new DataSchema.ColumnDataType[]{
+        DataSchema.ColumnDataType.INT});
+    Map<String, String> opChainMetadata = new HashMap<>();
+    opChainMetadata.put("timeoutMs", "100000");
+    ThreadPoolExecutor executorService =
+        new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>());
+    CountDownLatch blocker = new CountDownLatch(1);
+    // Occupy the only thread, so that the execution task stays queued
+    executorService.submit(() -> {
+      blocker.await();
+      return null;
+    });
+    AtomicBoolean executed = new AtomicBoolean();
+    LeafOperator operator = new LeafOperator(OperatorTestUtil.getContext(opChainMetadata), mockQueryRequests(1),
+        schema, mock(QueryExecutor.class), executorService) {
+      @Override
+      void execute() {
+        executed.set(true);
+      }
+    };
+    // Starts the execution, then waits for its blocks
+    Thread consumer = new Thread(operator::getNextBlock);
+    consumer.start();
+    try {
+      TestUtils.waitForCondition(ignored -> executorService.getQueue().size() == 1, 10_000L,
+          "execution task was not queued");
+      operator.earlyTerminate();
+      assertEquals(operator._executionDone.getCount(), 0);
+    } finally {
+      blocker.countDown();
+      consumer.interrupt();
+      consumer.join();
+      executorService.shutdown();
+    }
+    assertTrue(executorService.awaitTermination(10, TimeUnit.SECONDS));
+    assertFalse(executed.get());
+  }
+
   @Test
   public void executionThreadShouldNotBlockOnLastResultsBlockWhenCancelled()
       throws Exception {
@@ -611,6 +659,35 @@ public class LeafOperatorTest {
     MultiStageOperator.Type.LEAF.mergeInto(brokerResponse, leafStats);
     assertTrue(brokerResponse.isApproximatedResult());
     assertTrue(JsonUtils.objectToJsonNode(brokerResponse).path("approximatedResult").asBoolean());
+    operator.close();
+  }
+
+  @Test
+  public void shouldPropagateServingAck() {
+    QueryContext queryContext = QueryContextConverterUtils.getQueryContext("SELECT COUNT(*) FROM tbl");
+    AggregationResultsBlock aggBlock =
+        new AggregationResultsBlock(queryContext.getAggregationFunctions(), List.of(2L), queryContext);
+    InstanceResponseBlock responseBlock = new InstanceResponseBlock(aggBlock);
+    // One ack per scan, joined by the server; identical acks are reported once, like in the single-stage engine
+    responseBlock.addMetadata(DataTable.MetadataKey.SERVING_ACK.getName(), "ack-1\nack-2\nack-1");
+    QueryExecutor queryExecutor = mockQueryExecutor(List.of(), responseBlock);
+    LeafOperator operator =
+        new LeafOperator(OperatorTestUtil.getTracingContext(), mockQueryRequests(1), aggBlock.getDataSchema(),
+            queryExecutor, _executorService);
+    _operatorRef.set(operator);
+
+    MseBlock resultBlock = operator.nextBlock();
+
+    assertEquals(((MseBlock.Data) resultBlock).asRowHeap().getRows().get(0), new Object[]{2L});
+    assertTrue(operator.nextBlock().isEos());
+    StatMap<LeafOperator.StatKey> leafStats = operator.copyStatMaps();
+    assertEquals(leafStats.getStringSet(LeafOperator.StatKey.SERVING_ACKS), Set.of("ack-1", "ack-2"));
+    // The acks also reach the top level of the broker response
+    StatMap<BrokerResponseNativeV2.StatKey> brokerStats = new StatMap<>(BrokerResponseNativeV2.StatKey.class);
+    LeafOperator.StatKey.SERVING_ACKS.updateBrokerMetadata(brokerStats, leafStats);
+    BrokerResponseNativeV2 brokerResponse = new BrokerResponseNativeV2();
+    brokerResponse.addBrokerStats(brokerStats);
+    assertEquals(brokerResponse.getServingAcks(), List.of("ack-1", "ack-2"));
     operator.close();
   }
 

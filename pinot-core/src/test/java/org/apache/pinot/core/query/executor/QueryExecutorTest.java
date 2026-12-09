@@ -19,16 +19,19 @@
 package org.apache.pinot.core.query.executor;
 
 import java.io.File;
+import java.io.IOException;
 import java.net.URL;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -39,6 +42,7 @@ import javax.annotation.Nullable;
 import org.apache.commons.configuration2.PropertiesConfiguration;
 import org.apache.commons.io.FileUtils;
 import org.apache.helix.HelixManager;
+import org.apache.pinot.common.datatable.DataTable;
 import org.apache.pinot.common.datatable.DataTable.MetadataKey;
 import org.apache.pinot.common.metrics.ServerMetrics;
 import org.apache.pinot.common.metrics.ServerTimer;
@@ -53,6 +57,7 @@ import org.apache.pinot.core.data.manager.provider.DefaultTableDataManagerProvid
 import org.apache.pinot.core.data.manager.provider.TableDataManagerProvider;
 import org.apache.pinot.core.operator.blocks.InstanceResponseBlock;
 import org.apache.pinot.core.operator.blocks.results.AggregationResultsBlock;
+import org.apache.pinot.core.operator.blocks.results.BaseResultsBlock;
 import org.apache.pinot.core.operator.blocks.results.GroupByResultsBlock;
 import org.apache.pinot.core.operator.timeseries.TimeSeriesOperatorUtils;
 import org.apache.pinot.core.plan.Plan;
@@ -60,6 +65,10 @@ import org.apache.pinot.core.plan.maker.PlanMaker;
 import org.apache.pinot.core.query.aggregation.function.TimeSeriesAggregationFunction;
 import org.apache.pinot.core.query.request.ServerQueryRequest;
 import org.apache.pinot.core.query.request.context.QueryContext;
+import org.apache.pinot.core.query.serving.SegmentServingGate;
+import org.apache.pinot.core.query.serving.ServingDeniedException;
+import org.apache.pinot.core.query.serving.ServingToken;
+import org.apache.pinot.segment.local.data.manager.SegmentDataManager;
 import org.apache.pinot.segment.local.data.manager.TableDataManager;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
 import org.apache.pinot.segment.local.segment.creator.SegmentTestUtils;
@@ -79,6 +88,8 @@ import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.readers.FileFormat;
 import org.apache.pinot.spi.env.CommonsConfigurationUtils;
 import org.apache.pinot.spi.env.PinotConfiguration;
+import org.apache.pinot.spi.exception.EarlyTerminationException;
+import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.apache.pinot.spi.query.QueryThreadContext;
 import org.apache.pinot.spi.utils.ReadMode;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
@@ -106,6 +117,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNotSame;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertSame;
@@ -133,6 +145,7 @@ public class QueryExecutorTest {
   private final List<String> _segmentNames = new ArrayList<>(NUM_SEGMENTS_TO_GENERATE);
 
   private QueryExecutor _queryExecutor;
+  private TableDataManager _tableDataManager;
 
   @BeforeClass
   public void setUp()
@@ -186,13 +199,13 @@ public class QueryExecutorTest {
     TableDataManagerProvider tableDataManagerProvider = new DefaultTableDataManagerProvider();
     tableDataManagerProvider.init(instanceDataManagerConfig, mock(HelixManager.class), new SegmentLocks(), null,
         mock(ServerReloadJobStatusCache.class));
-    TableDataManager tableDataManager = tableDataManagerProvider.getTableDataManager(tableConfig, schema);
-    tableDataManager.start();
+    _tableDataManager = tableDataManagerProvider.getTableDataManager(tableConfig, schema);
+    _tableDataManager.start();
     for (ImmutableSegment indexSegment : _indexSegments) {
-      tableDataManager.addSegment(indexSegment);
+      _tableDataManager.addSegment(indexSegment);
     }
     InstanceDataManager instanceDataManager = mock(InstanceDataManager.class);
-    when(instanceDataManager.getTableDataManager(OFFLINE_TABLE_NAME)).thenReturn(tableDataManager);
+    when(instanceDataManager.getTableDataManager(OFFLINE_TABLE_NAME)).thenReturn(_tableDataManager);
 
     // Set up the query executor
     resourceUrl = getClass().getClassLoader().getResource(QUERY_EXECUTOR_CONFIG_PATH);
@@ -594,6 +607,334 @@ public class QueryExecutorTest {
       }
     }
     assertTrue(foundChicago, "Did not find the expected time-series");
+  }
+
+  // Segment serving gate
+
+  /// Gate that records every call and denies admission or emission on demand.
+  private static class RecordingServingGate implements SegmentServingGate {
+    final List<String> _events = Collections.synchronizedList(new ArrayList<>());
+    volatile boolean _denyAdmission;
+    volatile boolean _failAdmission;
+    volatile boolean _denyEmission;
+    volatile boolean _failGate;
+    volatile List<String> _requestedSegments;
+    volatile List<IndexSegment> _acquiredSegments;
+
+    @Override
+    public ServingToken checkAdmission(String tableNameWithType, List<String> requestedSegments,
+        List<IndexSegment> acquiredSegments, long requestId, long requestArrivalTimeMs)
+        throws ServingDeniedException {
+      _events.add("admit:" + tableNameWithType);
+      _requestedSegments = requestedSegments;
+      _acquiredSegments = acquiredSegments;
+      assertTrue(requestArrivalTimeMs <= System.currentTimeMillis());
+      if (_denyAdmission) {
+        throw new ServingDeniedException("VIEW_MISMATCH: test admission denial");
+      }
+      if (_failAdmission) {
+        throw new IllegalStateException("test admission failure");
+      }
+      return new ServingToken() {
+      };
+    }
+
+    @Override
+    public void checkEmit(ServingToken token)
+        throws ServingDeniedException {
+      _events.add("emit");
+      if (_denyEmission) {
+        throw new ServingDeniedException("QUARANTINED: test emission denial");
+      }
+      if (_failGate) {
+        throw new IllegalStateException("test emission failure");
+      }
+    }
+
+    @Override
+    public String ack(ServingToken token, boolean cutShort) {
+      _events.add(cutShort ? "ack:cutShort" : "ack");
+      return "test-ack";
+    }
+
+    @Override
+    public void release(ServingToken token) {
+      _events.add("release");
+      if (_failGate) {
+        throw new IllegalStateException("test release failure");
+      }
+    }
+  }
+
+  private InstanceResponseBlock executeCountWithGate(SegmentServingGate gate, InstanceRequest instanceRequest) {
+    ServerQueryExecutorV1Impl queryExecutor = (ServerQueryExecutorV1Impl) _queryExecutor;
+    queryExecutor.setServingGate(gate);
+    try {
+      return execute(instanceRequest);
+    } finally {
+      queryExecutor.setServingGate(SegmentServingGate.ALLOW_ALL);
+    }
+  }
+
+  private InstanceResponseBlock executeCountWithGate(SegmentServingGate gate, List<String> segments) {
+    String query = "SELECT COUNT(*) FROM " + OFFLINE_TABLE_NAME;
+    InstanceRequest instanceRequest = new InstanceRequest(0L, CalciteSqlCompiler.compileToBrokerRequest(query));
+    instanceRequest.setSearchSegments(segments);
+    return executeCountWithGate(gate, instanceRequest);
+  }
+
+  /// Gate created from the query executor config; records the init and shut down calls.
+  public static class ConfiguredServingGate implements SegmentServingGate {
+    static volatile PinotConfiguration _initConfig;
+    static volatile InstanceDataManager _initInstanceDataManager;
+    static volatile int _numShutDowns;
+
+    @Override
+    public void init(PinotConfiguration config, InstanceDataManager instanceDataManager) {
+      _initConfig = config;
+      _initInstanceDataManager = instanceDataManager;
+    }
+
+    @Override
+    public void shutDown() {
+      _numShutDowns++;
+    }
+  }
+
+  @Test
+  public void testServingGateIsCreatedFromConfigAndInitialized()
+      throws Exception {
+    Map<String, Object> properties = new HashMap<>();
+    properties.put(ServerQueryExecutorV1Impl.SERVING_GATE_CLASS, ConfiguredServingGate.class.getName());
+    properties.put("serving.gate.lease.ms", "1234");
+    InstanceDataManager instanceDataManager = mock(InstanceDataManager.class);
+    ServerQueryExecutorV1Impl queryExecutor = new ServerQueryExecutorV1Impl();
+    queryExecutor.init(new PinotConfiguration(properties), instanceDataManager, ServerMetrics.get());
+    assertSame(ConfiguredServingGate._initInstanceDataManager, instanceDataManager);
+    assertEquals(ConfiguredServingGate._initConfig.getProperty("lease.ms"), "1234");
+    queryExecutor.shutDown();
+    assertEquals(ConfiguredServingGate._numShutDowns, 1);
+  }
+
+  @Test
+  public void testServingGateAdmitsChecksAndAcks() {
+    RecordingServingGate gate = new RecordingServingGate();
+    InstanceResponseBlock instanceResponse = executeCountWithGate(gate, _segmentNames);
+    assertEquals(gate._events, List.of("admit:" + OFFLINE_TABLE_NAME, "emit", "ack", "release"));
+    assertEquals(gate._requestedSegments, _segmentNames);
+    assertEquals(gate._acquiredSegments.stream().map(IndexSegment::getSegmentName).collect(Collectors.toSet()),
+        Set.copyOf(_segmentNames));
+    assertEquals(((AggregationResultsBlock) instanceResponse.getResultsBlock()).getResults().get(0), 60000L);
+    assertEquals(instanceResponse.getResponseMetadata().get(MetadataKey.SERVING_ACK.getName()), "test-ack");
+  }
+
+  @Test
+  public void testServingGateDeniedAdmissionIsAnError()
+      throws IOException {
+    RecordingServingGate gate = new RecordingServingGate();
+    gate._denyAdmission = true;
+    InstanceResponseBlock instanceResponse = executeCountWithGate(gate, _segmentNames);
+    assertNull(instanceResponse.getResultsBlock());
+    DataTable dataTable = instanceResponse.toDataTable();
+    assertEquals(dataTable.getNumberOfRows(), 0);
+    assertTrue(dataTable.getExceptions().get(QueryErrorCode.SERVING_DENIED.getId()).startsWith("VIEW_MISMATCH"));
+    // Nothing admitted, so nothing to emit or release
+    assertEquals(gate._events, List.of("admit:" + OFFLINE_TABLE_NAME));
+    assertSegmentsNotLeaked();
+  }
+
+  /// A gate that throws at admission fails the scan closed, like any other gate failure: the client gets a fixed
+  /// message, and the acquired segments are released.
+  @Test
+  public void testServingGateAdmissionFailureFailsClosed() {
+    RecordingServingGate gate = new RecordingServingGate();
+    gate._failAdmission = true;
+    InstanceResponseBlock instanceResponse = executeCountWithGate(gate, _segmentNames);
+    assertNull(instanceResponse.getResultsBlock());
+    String message = instanceResponse.getExceptions().get(QueryErrorCode.SERVING_DENIED.getId());
+    assertTrue(message.startsWith("Serving gate failed on: "), message);
+    assertFalse(message.contains("test admission failure"), message);
+    assertEquals(gate._events, List.of("admit:" + OFFLINE_TABLE_NAME));
+    assertSegmentsNotLeaked();
+  }
+
+  /// Each segment is referenced by the table data manager only.
+  private void assertSegmentsNotLeaked() {
+    for (String segmentName : _segmentNames) {
+      SegmentDataManager segmentDataManager = _tableDataManager.acquireSegment(segmentName);
+      try {
+        assertEquals(segmentDataManager.getReferenceCount(), 2, segmentName);
+      } finally {
+        _tableDataManager.releaseSegment(segmentDataManager);
+      }
+    }
+  }
+
+  @Test
+  public void testServingGateDeniedEmissionIsAnError()
+      throws IOException {
+    RecordingServingGate gate = new RecordingServingGate();
+    gate._denyEmission = true;
+    InstanceResponseBlock instanceResponse = executeCountWithGate(gate, _segmentNames);
+    assertNull(instanceResponse.getResultsBlock());
+    DataTable dataTable = instanceResponse.toDataTable();
+    assertTrue(dataTable.getExceptions().get(QueryErrorCode.SERVING_DENIED.getId()).startsWith("QUARANTINED"));
+    assertFalse(dataTable.getMetadata().containsKey(MetadataKey.SERVING_ACK.getName()));
+    assertEquals(gate._events, List.of("admit:" + OFFLINE_TABLE_NAME, "emit", "release"));
+  }
+
+  /// A streamed aggregation (as run by the multi-stage leaf stage) ends with a response without results block, which is
+  /// still checked and acknowledged.
+  @Test
+  public void testServingGateChecksAndAcksStreamedResponse() {
+    List<BaseResultsBlock> streamedBlocks = Collections.synchronizedList(new ArrayList<>());
+    RecordingServingGate gate = new RecordingServingGate();
+    InstanceResponseBlock instanceResponse =
+        executeStreamingWithGate(gate, "SELECT COUNT(*) FROM " + OFFLINE_TABLE_NAME, streamedBlocks::add);
+    assertFalse(streamedBlocks.isEmpty());
+    assertNull(instanceResponse.getResultsBlock());
+    assertTrue(instanceResponse.getExceptions().isEmpty(), instanceResponse.getExceptions().toString());
+    assertEquals(instanceResponse.getResponseMetadata().get(MetadataKey.SERVING_ACK.getName()), "test-ack");
+    List<String> events = new ArrayList<>(gate._events);
+    // One check per streamed block, then the final check, the ack and the release
+    assertEquals(events.size(), 1 + streamedBlocks.size() + 3, events.toString());
+    assertEquals(events.subList(events.size() - 3, events.size()), List.of("emit", "ack", "release"));
+  }
+
+  private InstanceResponseBlock executeStreamingWithGate(SegmentServingGate gate, String query,
+      ResultsBlockStreamer streamer) {
+    InstanceRequest instanceRequest = new InstanceRequest(0L, CalciteSqlCompiler.compileToBrokerRequest(query));
+    instanceRequest.setSearchSegments(_segmentNames);
+    ServerQueryRequest queryRequest =
+        new ServerQueryRequest(instanceRequest, ServerMetrics.get(), System.currentTimeMillis(), true);
+    ServerQueryExecutorV1Impl queryExecutor = (ServerQueryExecutorV1Impl) _queryExecutor;
+    queryExecutor.setServingGate(gate);
+    try (QueryThreadContext ignore = QueryThreadContext.openForSseTest()) {
+      return queryExecutor.execute(queryRequest, QUERY_RUNNERS, streamer);
+    } finally {
+      queryExecutor.setServingGate(SegmentServingGate.ALLOW_ALL);
+    }
+  }
+
+  /// A denial before a streamed block keeps the block from being sent and fails the response.
+  @Test
+  public void testServingGateDeniesStreamedBlock() {
+    List<BaseResultsBlock> streamedBlocks = Collections.synchronizedList(new ArrayList<>());
+    RecordingServingGate gate = new RecordingServingGate();
+    gate._denyEmission = true;
+    InstanceResponseBlock instanceResponse = executeStreamingWithGate(gate,
+        "SELECT orderAmount FROM " + OFFLINE_TABLE_NAME + " LIMIT 10", streamedBlocks::add);
+    assertTrue(streamedBlocks.isEmpty());
+    assertTrue(instanceResponse.getExceptions().get(QueryErrorCode.SERVING_DENIED.getId()).startsWith("QUARANTINED"));
+    assertFalse(instanceResponse.getResponseMetadata().containsKey(MetadataKey.SERVING_ACK.getName()));
+    assertEquals(gate._events.get(gate._events.size() - 1), "release");
+  }
+
+  /// A gate that throws before a streamed block keeps the block from being sent and fails the response with the fixed
+  /// message.
+  @Test
+  public void testServingGateFailureOnStreamedBlockFailsClosed() {
+    List<BaseResultsBlock> streamedBlocks = Collections.synchronizedList(new ArrayList<>());
+    RecordingServingGate gate = new RecordingServingGate();
+    gate._failGate = true;
+    InstanceResponseBlock instanceResponse = executeStreamingWithGate(gate,
+        "SELECT orderAmount FROM " + OFFLINE_TABLE_NAME + " LIMIT 10", streamedBlocks::add);
+    assertTrue(streamedBlocks.isEmpty());
+    String message = instanceResponse.getExceptions().get(QueryErrorCode.SERVING_DENIED.getId());
+    assertTrue(message.startsWith("Serving gate failed on: "), message);
+    assertFalse(message.contains("test emission failure"), message);
+    assertEquals(gate._events.get(gate._events.size() - 1), "release");
+  }
+
+  /// A consumer that stops a streamed scan early (e.g. a multi-stage leaf stage whose LIMIT is reached) gets the ack
+  /// of the cut short scan, without a final emission check: every block it received was checked.
+  @Test
+  public void testServingGateAcksScanCutShortByConsumer() {
+    RecordingServingGate gate = new RecordingServingGate();
+    ResultsBlockStreamer terminatedConsumer = new ResultsBlockStreamer() {
+      @Override
+      public void send(BaseResultsBlock block) {
+        throw new EarlyTerminationException("Query has been terminated");
+      }
+
+      @Override
+      public boolean isTerminated() {
+        return true;
+      }
+    };
+    InstanceResponseBlock instanceResponse =
+        executeStreamingWithGate(gate, "SELECT COUNT(*) FROM " + OFFLINE_TABLE_NAME, terminatedConsumer);
+    assertFalse(instanceResponse.getExceptions().isEmpty());
+    assertEquals(instanceResponse.getResponseMetadata().get(MetadataKey.SERVING_ACK.getName()), "test-ack");
+    assertEquals(gate._events.subList(gate._events.size() - 3, gate._events.size()),
+        List.of("emit", "ack:cutShort", "release"));
+  }
+
+  /// A logical table whose physical tables are both on the server is admitted and acked per scan; the acks of the
+  /// response are joined with '\n'.
+  @Test
+  public void testServingGateAcksEachScanOfLogicalTable() {
+    List<String> firstSegments = _segmentNames.subList(0, 1);
+    List<String> otherSegments = _segmentNames.subList(1, _segmentNames.size());
+    InstanceRequest instanceRequest = newLogicalTableRequest("SELECT COUNT(*) FROM logicalTable_OFFLINE",
+        newTableSegmentsInfo(OFFLINE_TABLE_NAME, firstSegments, null),
+        newTableSegmentsInfo(OFFLINE_TABLE_NAME, otherSegments, null));
+    RecordingServingGate gate = new RecordingServingGate();
+    InstanceResponseBlock instanceResponse = executeCountWithGate(gate, instanceRequest);
+    assertEquals(((AggregationResultsBlock) instanceResponse.getResultsBlock()).getResults().get(0), 60000L);
+    assertEquals(instanceResponse.getResponseMetadata().get(MetadataKey.SERVING_ACK.getName()),
+        "test-ack\ntest-ack");
+    assertEquals(gate._events, List.of("admit:" + OFFLINE_TABLE_NAME, "admit:" + OFFLINE_TABLE_NAME, "emit", "emit",
+        "ack", "ack", "release", "release"));
+  }
+
+  /// A gate that throws fails the response closed (its data is dropped), and a failing release does not fail it. The
+  /// client gets a fixed message, not the detail of the gate failure.
+  @Test
+  public void testServingGateFailureFailsClosed() {
+    RecordingServingGate gate = new RecordingServingGate();
+    gate._failGate = true;
+    InstanceResponseBlock instanceResponse = executeCountWithGate(gate, _segmentNames);
+    assertNull(instanceResponse.getResultsBlock());
+    String message = instanceResponse.getExceptions().get(QueryErrorCode.SERVING_DENIED.getId());
+    assertTrue(message.startsWith("Serving gate failed on: "), message);
+    assertFalse(message.contains("test emission failure"), message);
+    assertEquals(gate._events, List.of("admit:" + OFFLINE_TABLE_NAME, "emit", "release"));
+  }
+
+  /// A response with data and a missing segment is still checked: a denial drops the data, and it gets no ack.
+  @Test
+  public void testServingGateChecksResponseWithMissingSegment() {
+    List<String> requestedSegments = new ArrayList<>(_segmentNames);
+    requestedSegments.add("missingSegment");
+    RecordingServingGate gate = new RecordingServingGate();
+    InstanceResponseBlock instanceResponse = executeCountWithGate(gate, requestedSegments);
+    assertEquals(gate._requestedSegments, requestedSegments);
+    assertFalse(gate._acquiredSegments.stream().anyMatch(s -> s.getSegmentName().equals("missingSegment")));
+    assertNotNull(instanceResponse.getResultsBlock());
+    assertTrue(instanceResponse.getExceptions().containsKey(QueryErrorCode.SERVER_SEGMENT_MISSING.getId()));
+    assertEquals(gate._events, List.of("admit:" + OFFLINE_TABLE_NAME, "emit", "release"));
+
+    gate = new RecordingServingGate();
+    gate._denyEmission = true;
+    instanceResponse = executeCountWithGate(gate, requestedSegments);
+    assertNull(instanceResponse.getResultsBlock());
+    assertTrue(instanceResponse.getExceptions().containsKey(QueryErrorCode.SERVER_SEGMENT_MISSING.getId()));
+    assertTrue(instanceResponse.getExceptions().containsKey(QueryErrorCode.SERVING_DENIED.getId()));
+  }
+
+  /// A table not set up on the server with only optional segments serves nothing, so the gate is not consulted.
+  @Test
+  public void testServingGateSkipsTableNotOnServer() {
+    String query = "SELECT COUNT(*) FROM otherTable_OFFLINE";
+    InstanceRequest instanceRequest = new InstanceRequest(0L, CalciteSqlCompiler.compileToBrokerRequest(query));
+    instanceRequest.setSearchSegments(List.of());
+    instanceRequest.setOptionalSegments(List.of("newSegment"));
+    RecordingServingGate gate = new RecordingServingGate();
+    InstanceResponseBlock instanceResponse = executeCountWithGate(gate, instanceRequest);
+    assertTrue(instanceResponse.getExceptions().isEmpty(), instanceResponse.getExceptions().toString());
+    assertEquals(((AggregationResultsBlock) instanceResponse.getResultsBlock()).getResults().get(0), 0L);
+    assertTrue(gate._events.isEmpty(), gate._events.toString());
   }
 
   @AfterClass

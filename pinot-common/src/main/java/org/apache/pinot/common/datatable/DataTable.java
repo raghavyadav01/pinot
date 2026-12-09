@@ -187,11 +187,16 @@ public interface DataTable {
     DIRECT_REMOTE_ACCESS_BYTES(48, "directRemoteAccessBytes", MetadataValueType.LONG),
     // Set when an aggregation function that can answer exactly returned an approximate final result on the server,
     // for example a SMART function that switched to a sketch.
-    APPROXIMATED_RESULT(49, "approximatedResult", MetadataValueType.STRING);
+    APPROXIMATED_RESULT(49, "approximatedResult", MetadataValueType.STRING),
+    // Opaque acknowledgements ('\n'-joined, one per table scan) returned by a server-side segment serving gate for a
+    // successful response. Servers only send it when a gate is configured. A broker that does not know this key
+    // cannot skip its value and misreads the rest of the metadata, so upgrade the brokers before configuring a gate on
+    // the servers.
+    SERVING_ACK(50, "servingAck", MetadataValueType.STRING);
 
     // We keep this constant to track the max id added so far for backward compatibility.
     // Increase it when adding new keys, but NEVER DECREASE IT!!!
-    private static final int MAX_ID = APPROXIMATED_RESULT.getId();
+    private static final int MAX_ID = SERVING_ACK.getId();
 
     private static final MetadataKey[] ID_TO_ENUM_KEY_MAP = new MetadataKey[MAX_ID + 1];
     private static final Map<String, MetadataKey> NAME_TO_ENUM_KEY_MAP = new HashMap<>();

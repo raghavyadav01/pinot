@@ -20,9 +20,12 @@ package org.apache.pinot.core.query.reduce;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.function.LongConsumer;
 import org.apache.pinot.common.datatable.DataTable;
@@ -81,6 +84,9 @@ public class ExecutionStatsAggregator {
   private boolean _numGroupsLimitReached = false;
   private boolean _numGroupsWarningLimitReached = false;
   private boolean _approximatedResult = false;
+  // Acks of the server-side segment serving gate, one per table scan; identical acks are kept once, like the
+  // multi-stage engine does
+  private final Set<String> _servingAcks = new LinkedHashSet<>();
   private boolean _maxRowsInDistinctReached = false;
   private boolean _maxRowsWithoutChangeInDistinctReached = false;
   private boolean _maxExecutionTimeInDistinctReached = false;
@@ -252,6 +258,10 @@ public class ExecutionStatsAggregator {
     _numGroupsWarningLimitReached |=
         Boolean.parseBoolean(metadata.get(DataTable.MetadataKey.NUM_GROUPS_WARNING_LIMIT_REACHED.getName()));
     _approximatedResult |= Boolean.parseBoolean(metadata.get(DataTable.MetadataKey.APPROXIMATED_RESULT.getName()));
+    String servingAcks = metadata.get(DataTable.MetadataKey.SERVING_ACK.getName());
+    if (servingAcks != null) {
+      Collections.addAll(_servingAcks, servingAcks.split("\n"));
+    }
     String distinctEarlyTermination =
         metadata.get(DataTable.MetadataKey.EARLY_TERMINATION_REASON.getName());
     if (distinctEarlyTermination != null) {
@@ -299,6 +309,7 @@ public class ExecutionStatsAggregator {
     brokerResponseNative.setNumGroupsLimitReached(_numGroupsLimitReached);
     brokerResponseNative.setNumGroupsWarningLimitReached(_numGroupsWarningLimitReached);
     brokerResponseNative.setApproximatedResult(_approximatedResult);
+    brokerResponseNative.setServingAcks(List.copyOf(_servingAcks));
     brokerResponseNative.setMaxRowsInDistinctReached(_maxRowsInDistinctReached);
     brokerResponseNative.setMaxRowsWithoutChangeInDistinctReached(_maxRowsWithoutChangeInDistinctReached);
     brokerResponseNative.setMaxExecutionTimeInDistinctReached(_maxExecutionTimeInDistinctReached);
@@ -457,6 +468,9 @@ public class ExecutionStatsAggregator {
     }
     if (_approximatedResult) {
       metadata.put(DataTable.MetadataKey.APPROXIMATED_RESULT.getName(), "true");
+    }
+    if (!_servingAcks.isEmpty()) {
+      metadata.put(DataTable.MetadataKey.SERVING_ACK.getName(), String.join("\n", _servingAcks));
     }
 
     // EARLY_TERMINATION_REASON: 1-string wire format ↔ 3-boolean accumulator. aggregate() OR-reduces

@@ -56,7 +56,7 @@ import org.apache.pinot.common.response.ProcessingException;
     "realtimeResponseSerMemAllocatedBytes", "offlineTotalMemAllocatedBytes", "realtimeTotalMemAllocatedBytes",
     "totalMemAllocatedBytes", "pools", "rlsFiltersApplied", "approximatedResult", "groupsTrimmed",
     "mseLiteLeafStageLimitReached", "mseLiteLeafStageEffectiveLimit", "mseLiteFanOutAdjustedLimitApplied",
-    "responseMetadata"
+    "servingAcks", "responseMetadata"
 })
 public class BrokerResponseNativeV2 implements BrokerResponse {
   private final StatMap<StatKey> _brokerStats = new StatMap<>(StatKey.class);
@@ -219,6 +219,13 @@ public class BrokerResponseNativeV2 implements BrokerResponse {
   @JsonInclude(JsonInclude.Include.NON_EMPTY)
   public List<String> getEarlyTerminationReasons() {
     return List.copyOf(_brokerStats.getStringSet(StatKey.EARLY_TERMINATION_REASONS));
+  }
+
+  /// Acknowledgements returned by server-side segment serving gates for the leaf scans of the query, one per admitted
+  /// scan that returned an ack.
+  @JsonInclude(JsonInclude.Include.NON_EMPTY)
+  public List<String> getServingAcks() {
+    return List.copyOf(_brokerStats.getStringSet(StatKey.SERVING_ACKS));
   }
 
   @Override
@@ -615,7 +622,8 @@ public class BrokerResponseNativeV2 implements BrokerResponse {
     REMOTE_ACCESS_BYTES(StatMap.Type.LONG),
     NUM_DIRECT_REMOTE_ACCESSES(StatMap.Type.LONG),
     DIRECT_REMOTE_ACCESS_BYTES(StatMap.Type.LONG),
-    APPROXIMATED_RESULT(StatMap.Type.BOOLEAN);
+    APPROXIMATED_RESULT(StatMap.Type.BOOLEAN),
+    SERVING_ACKS(StatMap.Type.STRING_SET);
 
     private final StatMap.Type _type;
 
