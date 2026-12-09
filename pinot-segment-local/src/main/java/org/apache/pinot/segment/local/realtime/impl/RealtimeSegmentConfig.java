@@ -73,6 +73,7 @@ public class RealtimeSegmentConfig {
   private final MultiColumnTextIndexConfig _multiColIndexConfig;
   private final boolean _dropRecordOnPartitionMismatch;
   private final boolean _failOnRowError;
+  private final boolean _redactRowsInLogs;
 
   // TODO: Clean up this constructor. Most of these things can be extracted from tableConfig.
 
@@ -101,7 +102,8 @@ public class RealtimeSegmentConfig {
       String consumerDir,
       @Nullable MultiColumnTextIndexConfig textIndexConfig,
       boolean dropRecordOnPartitionMismatch,
-      boolean failOnRowError) {
+      boolean failOnRowError,
+      boolean redactRowsInLogs) {
     _tableNameWithType = tableNameWithType;
     _segmentName = segmentName;
     _streamName = streamName;
@@ -126,6 +128,7 @@ public class RealtimeSegmentConfig {
     _multiColIndexConfig = textIndexConfig;
     _dropRecordOnPartitionMismatch = dropRecordOnPartitionMismatch;
     _failOnRowError = failOnRowError;
+    _redactRowsInLogs = redactRowsInLogs;
   }
 
   public String getTableNameWithType() {
@@ -231,6 +234,11 @@ public class RealtimeSegmentConfig {
     return _failOnRowError;
   }
 
+  /// Whether row content must be kept out of logs and exceptions.
+  public boolean isRedactRowsInLogs() {
+    return _redactRowsInLogs;
+  }
+
   public static class Builder {
     private String _tableNameWithType;
     private String _segmentName;
@@ -258,6 +266,7 @@ public class RealtimeSegmentConfig {
     private MultiColumnTextIndexConfig _textIndexConfig;
     private boolean _dropRecordOnPartitionMismatch;
     private boolean _failOnRowError;
+    private boolean _redactRowsInLogs;
 
     public Builder() {
       _indexConfigByCol = new HashMap<>();
@@ -429,6 +438,11 @@ public class RealtimeSegmentConfig {
       return this;
     }
 
+    public Builder setRedactRowsInLogs(boolean redactRowsInLogs) {
+      _redactRowsInLogs = redactRowsInLogs;
+      return this;
+    }
+
     public RealtimeSegmentConfig build() {
       Map<String, FieldIndexConfigs> indexConfigByCol = Maps.newHashMapWithExpectedSize(_indexConfigByCol.size());
       for (Map.Entry<String, FieldIndexConfigs.Builder> entry : _indexConfigByCol.entrySet()) {
@@ -440,7 +454,7 @@ public class RealtimeSegmentConfig {
           _memoryManager, _statsHistory, _partitionColumn, _partitionFunction, _partitionId, _aggregateMetrics,
           _ingestionAggregationConfigs, _defaultNullHandlingEnabled, _partitionUpsertMetadataManager,
           _partitionDedupMetadataManager, _consumerDir, _textIndexConfig, _dropRecordOnPartitionMismatch,
-          _failOnRowError);
+          _failOnRowError, _redactRowsInLogs);
     }
   }
 }

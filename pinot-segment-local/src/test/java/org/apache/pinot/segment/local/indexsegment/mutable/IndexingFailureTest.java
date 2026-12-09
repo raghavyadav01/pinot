@@ -24,8 +24,17 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import org.apache.commons.lang3.exception.ExceptionUtils;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.LoggerContext;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.LoggerConfig;
+import org.apache.logging.log4j.core.config.Property;
 import org.apache.pinot.common.metrics.ServerMeter;
 import org.apache.pinot.common.metrics.ServerMetrics;
+import org.apache.pinot.common.partition.function.ModuloPartitionFunction;
 import org.apache.pinot.segment.local.PinotBuffersAfterMethodCheckRule;
 import org.apache.pinot.segment.local.data.manager.TableDataManager;
 import org.apache.pinot.segment.local.upsert.PartitionUpsertMetadataManager;
@@ -51,6 +60,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.matches;
 import static org.mockito.Mockito.*;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
@@ -62,6 +72,8 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
   private static final String STRING_COL = "string_col";
   private static final String JSON_COL = "json_col";
   private static final StreamMessageMetadata METADATA = mock(StreamMessageMetadata.class);
+
+  private static final String SECRET = "s3cr3t-row-content-4d1e";
 
   private Schema _schema;
   private MutableSegmentImpl _mutableSegment;
@@ -86,9 +98,9 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
     _mutableSegment.destroy();
   }
 
-  private MutableSegmentImpl createFailOnRowErrorSegment() {
+  private MutableSegmentImpl createFailOnRowErrorSegment(boolean redactRowsInLogs) {
     return MutableSegmentImplTestUtils.createMutableSegmentImpl(_schema, Set.of(INT_COL, STRING_COL),
-        Map.of(JSON_COL, new JsonIndexConfig()), _serverMetrics, true);
+        Map.of(JSON_COL, new JsonIndexConfig()), _serverMetrics, true, redactRowsInLogs);
   }
 
   private static GenericRow row(int intValue, String stringValue, String jsonValue) {
@@ -102,7 +114,7 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
   @Test
   public void testIndexFailureThrowsTypedWhenFailOnRowError()
       throws IOException {
-    MutableSegmentImpl mutableSegment = createFailOnRowErrorSegment();
+    MutableSegmentImpl mutableSegment = createFailOnRowErrorSegment(false);
     try {
       mutableSegment.index(row(0, "a", "{\"valid\": \"json\"}"), METADATA);
       RowIndexingException e = expectThrows(RowIndexingException.class,
@@ -120,7 +132,7 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
   @Test
   public void testDictionaryNullValueThrowsTypedWhenFailOnRowError()
       throws IOException {
-    MutableSegmentImpl mutableSegment = createFailOnRowErrorSegment();
+    MutableSegmentImpl mutableSegment = createFailOnRowErrorSegment(false);
     try {
       GenericRow nullStringRow = row(0, null, "{\"valid\": \"json\"}");
       nullStringRow.addNullValueField(STRING_COL);
@@ -177,6 +189,69 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
       mutableSegment.destroy();
       partitionUpsertMetadataManager.stop();
       partitionUpsertMetadataManager.close();
+    }
+  }
+
+  /// With redactRowsInLogs, a skipped indexing failure is logged by exception class name only, and a mismatched
+  /// partition is logged without the partition column value.
+  @Test
+  public void testRedactedLogsCarryNoRowContent()
+      throws IOException {
+    MutableSegmentImpl mutableSegment = MutableSegmentImplTestUtils.createMutableSegmentImpl(_schema,
+        Set.of(INT_COL, STRING_COL), Map.of(JSON_COL, new JsonIndexConfig()), _serverMetrics, false, true);
+    int secretPartitionValue = 987654321;
+    MutableSegmentImpl partitionedSegment = MutableSegmentImplTestUtils.createMutableSegmentImpl(_schema, INT_COL,
+        new ModuloPartitionFunction(2, null), 0, false, true);
+    try (LogCapture logCapture = new LogCapture()) {
+      mutableSegment.index(row(1, "b", "{\"" + SECRET + "\": tru"), METADATA);
+      partitionedSegment.index(row(secretPartitionValue, "c", "{}"), METADATA);
+
+      String output = logCapture.getOutput();
+      assertTrue(output.contains("Failed to index value for column: " + JSON_COL), output);
+      assertTrue(output.contains("details redacted"), output);
+      assertTrue(output.contains("Found new partition: 1 from partition column: " + INT_COL), output);
+      assertFalse(output.contains(SECRET), output);
+      assertFalse(output.contains(Integer.toString(secretPartitionValue)), output);
+    } finally {
+      mutableSegment.destroy();
+      partitionedSegment.destroy();
+    }
+  }
+
+  /// Captures the formatted messages and stack traces logged under `org.apache.pinot` while open.
+  private static class LogCapture implements AutoCloseable {
+    private static final String LOGGER_NAME = "org.apache.pinot";
+    private final StringBuffer _output = new StringBuffer();
+    private final AbstractAppender _appender;
+
+    LogCapture() {
+      _appender = new AbstractAppender("indexingFailureLogCapture-" + System.nanoTime(), null, null, true,
+          Property.EMPTY_ARRAY) {
+        @Override
+        public void append(LogEvent event) {
+          _output.append(event.getMessage().getFormattedMessage()).append('\n');
+          if (event.getThrown() != null) {
+            _output.append(ExceptionUtils.getStackTrace(event.getThrown())).append('\n');
+          }
+        }
+      };
+      _appender.start();
+      LoggerContext context = (LoggerContext) LogManager.getContext(false);
+      LoggerConfig loggerConfig = context.getConfiguration().getLoggerConfig(LOGGER_NAME);
+      loggerConfig.addAppender(_appender, Level.ALL, null);
+      context.updateLoggers();
+    }
+
+    String getOutput() {
+      return _output.toString();
+    }
+
+    @Override
+    public void close() {
+      LoggerContext context = (LoggerContext) LogManager.getContext(false);
+      context.getConfiguration().getLoggerConfig(LOGGER_NAME).removeAppender(_appender.getName());
+      context.updateLoggers();
+      _appender.stop();
     }
   }
 

@@ -23,14 +23,10 @@ import java.util.Map;
 import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.readers.GenericRow;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 
 @SuppressWarnings({"rawtypes", "unchecked"})
 public class StreamDataDecoderImpl implements StreamDataDecoder {
-  private static final Logger LOGGER = LoggerFactory.getLogger(StreamDataDecoderImpl.class);
-
   public static final String KEY = "__key";
   public static final String HEADER_KEY_PREFIX = "__header$";
   public static final String METADATA_KEY_PREFIX = "__metadata$";
@@ -89,11 +85,8 @@ public class StreamDataDecoderImpl implements StreamDataDecoder {
         return new StreamDataDecoderResult(null,
             new RuntimeException("Encountered unknown exception when decoding a Stream message"));
       }
-    } catch (RetriableDecodeException e) {
-      // Not logged here: the consumer logs retriable failures, rate-limited
-      return new StreamDataDecoderResult(null, e);
     } catch (Exception e) {
-      LOGGER.error("Failed to decode StreamMessage", e);
+      // Not logged here: the caller gets the exception and logs it, as it knows whether row content may be logged
       return new StreamDataDecoderResult(null, e);
     }
   }

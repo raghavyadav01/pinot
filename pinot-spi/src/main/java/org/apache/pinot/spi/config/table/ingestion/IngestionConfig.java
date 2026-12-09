@@ -66,6 +66,14 @@ public class IngestionConfig extends BaseJsonConfig {
       + "skip the row. REALTIME only; cannot be combined with continueOnError, dedup or upsert consistencyMode NONE")
   private boolean _failOnRowError;
 
+  @JsonPropertyDescription("Keep row content out of the realtime consumer and re-ingestion logs (decoding, "
+      + "transforming, indexing and partition values), segment error info and row failure exceptions, and out of the "
+      + "record transformer logs wherever the table's ingestion config is used (realtime consumption, batch and minion "
+      + "segment generation). Exceptions are reported by class name, without their messages. Not covered: logs "
+      + "written by stream decoder and record enricher plugins themselves, primary keys logged by upsert and dedup "
+      + "metadata managers, and the messages of exceptions that fail a batch or minion segment generation job")
+  private boolean _redactRowsInLogs;
+
   @JsonPropertyDescription("Max consecutive failures allowed while fetching record from source.")
   private int _maxConsecutiveRecordFetchFailuresAllowed;
 
@@ -134,6 +142,10 @@ public class IngestionConfig extends BaseJsonConfig {
 
   public boolean isFailOnRowError() {
     return _failOnRowError;
+  }
+
+  public boolean isRedactRowsInLogs() {
+    return _redactRowsInLogs;
   }
 
   public boolean isRetryOnSegmentBuildPrecheckFailure() {
@@ -206,6 +218,10 @@ public class IngestionConfig extends BaseJsonConfig {
 
   public void setFailOnRowError(boolean failOnRowError) {
     _failOnRowError = failOnRowError;
+  }
+
+  public void setRedactRowsInLogs(boolean redactRowsInLogs) {
+    _redactRowsInLogs = redactRowsInLogs;
   }
 
   public void setRetryOnSegmentBuildPrecheckFailure(boolean retryOnSegmentBuildPrecheckFailure) {

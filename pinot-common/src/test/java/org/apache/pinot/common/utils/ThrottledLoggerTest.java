@@ -54,6 +54,20 @@ public class ThrottledLoggerTest {
   }
 
   @Test
+  public void testRedactRowsInLogsDropsExceptionDetails() {
+    Logger mockLogger = mock(Logger.class);
+    IngestionConfig config = new IngestionConfig();
+    config.setIngestionExceptionLogRateLimitPerMin(10);
+    config.setRedactRowsInLogs(true);
+    ThrottledLogger throttledLogger = new ThrottledLogger(mockLogger, config);
+
+    throttledLogger.warn("Error", new NumberFormatException("For input string: \"secret\""));
+
+    verify(mockLogger).warn(eq("Error (java.lang.NumberFormatException, details redacted)"), (Throwable) eq(null));
+    verify(mockLogger, never()).warn(anyString(), any(NumberFormatException.class));
+  }
+
+  @Test
   public void testDefaultIngestionConfigDisablesThrottling() {
     Logger mockLogger = mock(Logger.class);
     ThrottledLogger throttledLogger = new ThrottledLogger(mockLogger, null);

@@ -49,6 +49,7 @@ import java.util.function.Supplier;
 import javax.annotation.Nullable;
 import org.apache.commons.configuration2.ex.ConfigurationException;
 import org.apache.commons.io.FileUtils;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.helix.HelixDataAccessor;
 import org.apache.helix.HelixManager;
 import org.apache.helix.PropertyKey;
@@ -79,6 +80,8 @@ import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.local.upsert.PartitionUpsertMetadataManager;
 import org.apache.pinot.segment.local.upsert.TableUpsertMetadataManager;
 import org.apache.pinot.segment.local.upsert.UpsertContext;
+import org.apache.pinot.segment.local.utils.LogCapture;
+import org.apache.pinot.segment.local.utils.RedactedException;
 import org.apache.pinot.segment.local.utils.SegmentLocks;
 import org.apache.pinot.segment.local.utils.ServerReloadJobStatusCache;
 import org.apache.pinot.segment.spi.ImmutableSegment;
@@ -3167,25 +3170,27 @@ public class RealtimeSegmentDataManagerTest {
     }
   }
 
-  // Row ingestion failure contract (failOnRowError)
+  // Row ingestion failure contract (failOnRowError / redactRowsInLogs)
 
   private static final String SECRET = "s3cr3t-row-content-9b2f";
   private static final long FAILED_OFFSET_VALUE = START_OFFSET_VALUE + 1;
   // Table name of the fixture table config, which the consumer reports in row failures
   private static final String FIXTURE_TABLE_NAME = "Coffee_REALTIME";
 
-  private FakeRealtimeSegmentDataManager createRowFailureSegmentManager(boolean failOnRowError)
+  private FakeRealtimeSegmentDataManager createRowFailureSegmentManager(boolean failOnRowError,
+      boolean redactRowsInLogs)
       throws Exception {
-    return createRowFailureSegmentManager(failOnRowError,
+    return createRowFailureSegmentManager(failOnRowError, redactRowsInLogs,
         new ServerMetrics(PinotMetricUtils.getPinotMetricsRegistry()));
   }
 
   private FakeRealtimeSegmentDataManager createRowFailureSegmentManager(boolean failOnRowError,
-      ServerMetrics serverMetrics)
+      boolean redactRowsInLogs, ServerMetrics serverMetrics)
       throws Exception {
     TableConfig tableConfig = createTableConfig();
     IngestionConfig ingestionConfig = new IngestionConfig();
     ingestionConfig.setFailOnRowError(failOnRowError);
+    ingestionConfig.setRedactRowsInLogs(redactRowsInLogs);
     tableConfig.setIngestionConfig(ingestionConfig);
     FakeRealtimeSegmentDataManager segmentDataManager =
         createFakeSegmentManager(true, new TimeSupplier(), null, null, tableConfig, serverMetrics);
@@ -3297,7 +3302,7 @@ public class RealtimeSegmentDataManagerTest {
   @Test(dataProvider = "rowFailureStages")
   public void testFailOnRowErrorStopsBeforeOffsetAdvances(RowIngestionException.Stage stage)
       throws Throwable {
-    try (FakeRealtimeSegmentDataManager segmentDataManager = createRowFailureSegmentManager(true)) {
+    try (FakeRealtimeSegmentDataManager segmentDataManager = createRowFailureSegmentManager(true, false)) {
       MessageBatch<Object> batch = failingBatch(segmentDataManager, stage);
       RowIngestionException e = null;
       try {
@@ -3325,7 +3330,7 @@ public class RealtimeSegmentDataManagerTest {
   @Test
   public void testFailOnRowErrorTakesPrecedenceOverStopOnDecodeError()
       throws Throwable {
-    try (FakeRealtimeSegmentDataManager segmentDataManager = createRowFailureSegmentManager(true)) {
+    try (FakeRealtimeSegmentDataManager segmentDataManager = createRowFailureSegmentManager(true, false)) {
       Field stopOnDecodeErrorField = RealtimeSegmentDataManager.class.getDeclaredField("_stopOnDecodeError");
       stopOnDecodeErrorField.setAccessible(true);
       stopOnDecodeErrorField.set(segmentDataManager, true);
@@ -3340,10 +3345,91 @@ public class RealtimeSegmentDataManagerTest {
   @Test(dataProvider = "rowFailureStages")
   public void testRowErrorSkippedWhenFailOnRowErrorDisabled(RowIngestionException.Stage stage)
       throws Throwable {
-    try (FakeRealtimeSegmentDataManager segmentDataManager = createRowFailureSegmentManager(false)) {
+    try (FakeRealtimeSegmentDataManager segmentDataManager = createRowFailureSegmentManager(false, false)) {
       processStreamEvents(segmentDataManager, failingBatch(segmentDataManager, stage));
       Assert.assertEquals(currentOffset(segmentDataManager), START_OFFSET_VALUE + 3);
       Assert.assertEquals(segmentDataManager.getSegment().getNumDocsIndexed(), 2);
+    }
+  }
+
+  @Test(dataProvider = "rowFailureStages")
+  public void testRedactedRowFailureCarriesNoRowContent(RowIngestionException.Stage stage)
+      throws Throwable {
+    try (FakeRealtimeSegmentDataManager segmentDataManager = createRowFailureSegmentManager(true, true);
+        LogCapture logCapture = new LogCapture("org.apache.pinot")) {
+      RowIngestionException e = null;
+      try {
+        processStreamEvents(segmentDataManager, failingBatch(segmentDataManager, stage));
+      } catch (RowIngestionException rowIngestionException) {
+        e = rowIngestionException;
+      }
+      Assert.assertNotNull(e);
+      // The cause keeps the class name of the original failure, not its message
+      Assert.assertTrue(e.getCause() instanceof RedactedException);
+      Assert.assertTrue(e.getCause().getMessage().matches("[\\w.$]+ \\(details redacted\\)"),
+          e.getCause().getMessage());
+      Assert.assertFalse(ExceptionUtils.getStackTrace(e).contains(SECRET));
+
+      // Drive the consumer's stop path with that failure and check every sink
+      segmentDataManager._consumeLoopException = e;
+      segmentDataManager.createPartitionConsumer().run();
+      Assert.assertEquals(segmentDataManager._state.get(segmentDataManager), RealtimeSegmentDataManager.State.ERROR);
+      Assert.assertFalse(segmentDataManager._postConsumeStoppedReason.contains(SECRET));
+      ArgumentCaptor<SegmentErrorInfo> errorInfoCaptor = ArgumentCaptor.forClass(SegmentErrorInfo.class);
+      verify(segmentDataManager.getTableDataManager(), atLeast(1)).addSegmentError(eq(SEGMENT_NAME_STR),
+          errorInfoCaptor.capture());
+      for (SegmentErrorInfo errorInfo : errorInfoCaptor.getAllValues()) {
+        Assert.assertFalse(String.valueOf(errorInfo.getErrorMessage()).contains(SECRET));
+        Assert.assertFalse(String.valueOf(errorInfo.getStackTrace()).contains(SECRET));
+      }
+      Assert.assertFalse(logCapture.getOutput().isEmpty(), "Expected the failure to be logged");
+      Assert.assertFalse(logCapture.getOutput().contains(SECRET), logCapture.getOutput());
+    }
+  }
+
+  @Test(dataProvider = "rowFailureStages")
+  public void testRedactedSkippedRowLeavesNoRowContent(RowIngestionException.Stage stage)
+      throws Throwable {
+    try (FakeRealtimeSegmentDataManager segmentDataManager = createRowFailureSegmentManager(false, true);
+        LogCapture logCapture = new LogCapture("org.apache.pinot")) {
+      processStreamEvents(segmentDataManager, failingBatch(segmentDataManager, stage));
+      Assert.assertEquals(currentOffset(segmentDataManager), START_OFFSET_VALUE + 3);
+      ArgumentCaptor<SegmentErrorInfo> errorInfoCaptor = ArgumentCaptor.forClass(SegmentErrorInfo.class);
+      verify(segmentDataManager.getTableDataManager(), atLeast(0)).addSegmentError(eq(SEGMENT_NAME_STR),
+          errorInfoCaptor.capture());
+      for (SegmentErrorInfo errorInfo : errorInfoCaptor.getAllValues()) {
+        Assert.assertFalse(String.valueOf(errorInfo.getErrorMessage()).contains(SECRET));
+        Assert.assertFalse(String.valueOf(errorInfo.getStackTrace()).contains(SECRET));
+      }
+      Assert.assertFalse(logCapture.getOutput().contains(SECRET), logCapture.getOutput());
+    }
+  }
+
+  /// The retriable decode path logs and reports the decoder exception by class name only.
+  @Test
+  public void testRedactedRetriableDecodeErrorCarriesNoRowContent()
+      throws Throwable {
+    try (FakeRealtimeSegmentDataManager segmentDataManager = createRowFailureSegmentManager(false, true);
+        LogCapture logCapture = new LogCapture("org.apache.pinot")) {
+      StreamDataDecoder decoder = message -> message.getValue() instanceof GenericRow
+          ? new StreamDataDecoderResult((GenericRow) message.getValue(), null)
+          : new StreamDataDecoderResult(null, new RetriableDecodeException("Cannot decode: " + message.getValue()));
+      Field decoderField = RealtimeSegmentDataManager.class.getDeclaredField("_streamDataDecoder");
+      decoderField.setAccessible(true);
+      decoderField.set(segmentDataManager, decoder);
+
+      processStreamEvents(segmentDataManager, batchWithMiddle(SECRET));
+      // Stays at the failed message to fetch it again
+      Assert.assertEquals(currentOffset(segmentDataManager), START_OFFSET_VALUE + 1);
+      ArgumentCaptor<SegmentErrorInfo> errorInfoCaptor = ArgumentCaptor.forClass(SegmentErrorInfo.class);
+      verify(segmentDataManager.getTableDataManager()).addSegmentError(eq(SEGMENT_NAME_STR),
+          errorInfoCaptor.capture());
+      SegmentErrorInfo errorInfo = errorInfoCaptor.getValue();
+      Assert.assertTrue(String.valueOf(errorInfo.getStackTrace()).contains(
+          RetriableDecodeException.class.getName() + " (details redacted)"), errorInfo.getStackTrace());
+      Assert.assertFalse(String.valueOf(errorInfo.getStackTrace()).contains(SECRET));
+      Assert.assertTrue(logCapture.getOutput().contains("Retriable decode error at offset"), logCapture.getOutput());
+      Assert.assertFalse(logCapture.getOutput().contains(SECRET), logCapture.getOutput());
     }
   }
 
@@ -3353,7 +3439,8 @@ public class RealtimeSegmentDataManagerTest {
   public void testRowFailureStopsConsumerWithTypedReason()
       throws Exception {
     ServerMetrics serverMetrics = mock(ServerMetrics.class);
-    try (FakeRealtimeSegmentDataManager segmentDataManager = createRowFailureSegmentManager(true, serverMetrics)) {
+    try (FakeRealtimeSegmentDataManager segmentDataManager =
+        createRowFailureSegmentManager(true, false, serverMetrics)) {
       segmentDataManager._state.set(segmentDataManager, RealtimeSegmentDataManager.State.INITIAL_CONSUMING);
       segmentDataManager._consumeLoopException =
           new RowIngestionException(RowIngestionException.Stage.TRANSFORM, "TRANSFORM_FAILED", FIXTURE_TABLE_NAME,
@@ -3375,7 +3462,7 @@ public class RealtimeSegmentDataManagerTest {
   public void testRowFailureNotifiesListenerBeforeStateChange()
       throws Exception {
     List<String> notifications = new ArrayList<>();
-    try (FakeRealtimeSegmentDataManager segmentDataManager = createRowFailureSegmentManager(true)) {
+    try (FakeRealtimeSegmentDataManager segmentDataManager = createRowFailureSegmentManager(true, false)) {
       when(segmentDataManager.getTableDataManager().getRowIngestionFailureListener()).thenReturn(failure -> {
         try {
           notifications.add(failure.getTableNameWithType() + "|" + failure.getPartition() + "|" + failure.getOffset()
@@ -3405,7 +3492,8 @@ public class RealtimeSegmentDataManagerTest {
   public void testThrowingRowFailureListenerStillStopsConsumer()
       throws Exception {
     ServerMetrics serverMetrics = mock(ServerMetrics.class);
-    try (FakeRealtimeSegmentDataManager segmentDataManager = createRowFailureSegmentManager(true, serverMetrics)) {
+    try (FakeRealtimeSegmentDataManager segmentDataManager =
+        createRowFailureSegmentManager(true, false, serverMetrics)) {
       when(segmentDataManager.getTableDataManager().getRowIngestionFailureListener()).thenReturn(failure -> {
         throw new IllegalStateException("listener failed");
       });

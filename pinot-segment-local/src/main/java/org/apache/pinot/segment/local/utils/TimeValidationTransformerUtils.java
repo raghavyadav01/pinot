@@ -47,12 +47,14 @@ public class TimeValidationTransformerUtils {
   public static class TimeValidationConfig {
     private final DateTimeFormatSpec _timeFormatSpec;
     private final boolean _continueOnError;
+    private final boolean _redactRowsInLogs;
     private final ThrottledLogger _throttledLogger;
 
-    TimeValidationConfig(DateTimeFormatSpec timeFormatSpec, boolean continueOnError,
+    TimeValidationConfig(DateTimeFormatSpec timeFormatSpec, boolean continueOnError, boolean redactRowsInLogs,
         ThrottledLogger throttledLogger) {
       _timeFormatSpec = timeFormatSpec;
       _continueOnError = continueOnError;
+      _redactRowsInLogs = redactRowsInLogs;
       _throttledLogger = throttledLogger;
     }
 
@@ -62,6 +64,11 @@ public class TimeValidationTransformerUtils {
 
     public boolean isContinueOnError() {
       return _continueOnError;
+    }
+
+    /// Whether error messages must leave out the time value (see `IngestionConfig.isRedactRowsInLogs()`).
+    public boolean isRedactRowsInLogs() {
+      return _redactRowsInLogs;
     }
 
     public ThrottledLogger getThrottledLogger() {
@@ -93,11 +100,13 @@ public class TimeValidationTransformerUtils {
     DateTimeFormatSpec timeFormatSpec = dateTimeFieldSpec.getFormatSpec();
     boolean continueOnError = ingestionConfig.isContinueOnError();
     ThrottledLogger throttledLogger = new ThrottledLogger(LOGGER, ingestionConfig);
-    return new TimeValidationConfig(timeFormatSpec, continueOnError, throttledLogger);
+    return new TimeValidationConfig(timeFormatSpec, continueOnError, ingestionConfig.isRedactRowsInLogs(),
+        throttledLogger);
   }
 
   /// Transform (validate) a time value. Returns the value unchanged if valid, null if invalid.
-  /// Handles error logging/throwing based on the config's continueOnError setting.
+  /// Handles error logging/throwing based on the config's continueOnError setting. With redactRowsInLogs, the error
+  /// message leaves out the time value; the logged exception is redacted by the [ThrottledLogger].
   ///
   /// @param config The time validation configuration
   /// @param value The time value to validate
@@ -113,8 +122,10 @@ public class TimeValidationTransformerUtils {
     try {
       timeValueMs = config.getTimeFormatSpec().fromFormatToMillis(value.toString());
     } catch (Exception e) {
-      String errorMessage = String.format("Caught exception while parsing time value: %s with format: %s", value,
-          config.getTimeFormatSpec());
+      String errorMessage = config.isRedactRowsInLogs()
+          ? String.format("Caught exception while parsing time value with format: %s", config.getTimeFormatSpec())
+          : String.format("Caught exception while parsing time value: %s with format: %s", value,
+              config.getTimeFormatSpec());
       if (!config.isContinueOnError()) {
         throw new IllegalStateException(errorMessage, e);
       }
@@ -124,8 +135,10 @@ public class TimeValidationTransformerUtils {
 
     // Step 2: Validate
     if (!TimeUtils.timeValueInValidRange(timeValueMs)) {
-      String errorMessage = String.format("Time value: %s is not in valid range: %s",
-              new DateTime(timeValueMs, DateTimeZone.UTC), TimeUtils.VALID_TIME_INTERVAL);
+      String errorMessage = config.isRedactRowsInLogs()
+          ? String.format("Time value is not in valid range: %s", TimeUtils.VALID_TIME_INTERVAL)
+          : String.format("Time value: %s is not in valid range: %s", new DateTime(timeValueMs, DateTimeZone.UTC),
+              TimeUtils.VALID_TIME_INTERVAL);
       if (!config.isContinueOnError()) {
         throw new IllegalStateException(errorMessage);
       }

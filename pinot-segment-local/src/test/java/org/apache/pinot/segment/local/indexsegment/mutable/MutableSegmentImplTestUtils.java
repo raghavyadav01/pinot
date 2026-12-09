@@ -104,16 +104,17 @@ public class MutableSegmentImplTestUtils {
   }
 
   public static MutableSegmentImpl createMutableSegmentImpl(Schema schema, Set<String> invertedIndexColumns,
-      Map<String, JsonIndexConfig> jsonIndexConfigs, @Nullable ServerMetrics serverMetrics, boolean failOnRowError) {
+      Map<String, JsonIndexConfig> jsonIndexConfigs, @Nullable ServerMetrics serverMetrics, boolean failOnRowError,
+      boolean redactRowsInLogs) {
     return createMutableSegmentImpl(schema, Set.of(), Set.of(), invertedIndexColumns, jsonIndexConfigs, Map.of(),
-        false, null, true, null, null, null, serverMetrics, failOnRowError);
+        false, null, true, null, null, null, serverMetrics, failOnRowError, redactRowsInLogs);
   }
 
   public static MutableSegmentImpl createFailOnRowErrorUpsertSegment(Schema schema,
       Map<String, JsonIndexConfig> jsonIndexConfigs, String timeColumnName,
       PartitionUpsertMetadataManager partitionUpsertMetadataManager) {
     return createMutableSegmentImpl(schema, Set.of(), Set.of(), Set.of(), jsonIndexConfigs, Map.of(), false, null, true,
-        timeColumnName, partitionUpsertMetadataManager, null, null, true);
+        timeColumnName, partitionUpsertMetadataManager, null, null, true, false);
   }
 
   public static MutableSegmentImpl createMutableSegmentImplWithVectorIndexConfigs(Schema schema,
@@ -143,7 +144,7 @@ public class MutableSegmentImplTestUtils {
       @Nullable PartitionDedupMetadataManager partitionDedupMetadataManager, @Nullable ServerMetrics serverMetrics) {
     return createMutableSegmentImpl(schema, noDictionaryColumns, varLengthDictionaryColumns, invertedIndexColumns,
         jsonIndexConfigs, vectorIndexConfigs, aggregateMetrics, aggregationConfigs, nullHandlingEnabled,
-        timeColumnName, partitionUpsertMetadataManager, partitionDedupMetadataManager, serverMetrics, false);
+        timeColumnName, partitionUpsertMetadataManager, partitionDedupMetadataManager, serverMetrics, false, false);
   }
 
   private static MutableSegmentImpl createMutableSegmentImpl(Schema schema, Set<String> noDictionaryColumns,
@@ -152,7 +153,7 @@ public class MutableSegmentImplTestUtils {
       boolean aggregateMetrics, @Nullable List<AggregationConfig> aggregationConfigs, boolean nullHandlingEnabled,
       @Nullable String timeColumnName, @Nullable PartitionUpsertMetadataManager partitionUpsertMetadataManager,
       @Nullable PartitionDedupMetadataManager partitionDedupMetadataManager, @Nullable ServerMetrics serverMetrics,
-      boolean failOnRowError) {
+      boolean failOnRowError, boolean redactRowsInLogs) {
     RealtimeSegmentStatsHistory statsHistory = mock(RealtimeSegmentStatsHistory.class);
     when(statsHistory.getEstimatedCardinality(anyString())).thenReturn(200);
     when(statsHistory.getEstimatedAvgColSize(anyString())).thenReturn(32);
@@ -179,6 +180,7 @@ public class MutableSegmentImplTestUtils {
         .setPartitionUpsertMetadataManager(partitionUpsertMetadataManager)
         .setPartitionDedupMetadataManager(partitionDedupMetadataManager)
         .setFailOnRowError(failOnRowError)
+        .setRedactRowsInLogs(redactRowsInLogs)
         .setConsumerDir(TEMP_DIR.getAbsolutePath() + "/" + UUID.randomUUID() + "/consumerDir");
 
     for (Map.Entry<String, JsonIndexConfig> entry : jsonIndexConfigs.entrySet()) {
@@ -194,6 +196,13 @@ public class MutableSegmentImplTestUtils {
 
   public static MutableSegmentImpl createMutableSegmentImpl(Schema schema, String partitionColumn,
       PartitionFunction partitionFunction, int partitionId, boolean dropRecordOnPartitionMismatch) {
+    return createMutableSegmentImpl(schema, partitionColumn, partitionFunction, partitionId,
+        dropRecordOnPartitionMismatch, false);
+  }
+
+  public static MutableSegmentImpl createMutableSegmentImpl(Schema schema, String partitionColumn,
+      PartitionFunction partitionFunction, int partitionId, boolean dropRecordOnPartitionMismatch,
+      boolean redactRowsInLogs) {
     RealtimeSegmentStatsHistory statsHistory = mock(RealtimeSegmentStatsHistory.class);
     when(statsHistory.getEstimatedCardinality(anyString())).thenReturn(200);
     when(statsHistory.getEstimatedAvgColSize(anyString())).thenReturn(32);
@@ -212,6 +221,7 @@ public class MutableSegmentImplTestUtils {
         .setPartitionFunction(partitionFunction)
         .setPartitionId(partitionId)
         .setDropRecordOnPartitionMismatch(dropRecordOnPartitionMismatch)
+        .setRedactRowsInLogs(redactRowsInLogs)
         .setConsumerDir(TEMP_DIR.getAbsolutePath() + "/" + UUID.randomUUID() + "/consumerDir")
         .build();
     return new MutableSegmentImpl(realtimeSegmentConfig, null);

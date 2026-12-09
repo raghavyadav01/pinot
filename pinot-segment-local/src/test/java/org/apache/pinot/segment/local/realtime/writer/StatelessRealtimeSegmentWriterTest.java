@@ -41,13 +41,16 @@ import java.util.stream.Collectors;
 import java.util.stream.LongStream;
 import javax.annotation.Nullable;
 import org.apache.commons.io.FileUtils;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
 import org.apache.pinot.common.metrics.ServerMetrics;
 import org.apache.pinot.common.utils.LLCSegmentName;
 import org.apache.pinot.segment.local.indexsegment.mutable.MutableSegmentImpl;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
+import org.apache.pinot.segment.local.utils.LogCapture;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
+import org.apache.pinot.spi.config.table.ingestion.IngestionConfig;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.readers.GenericRow;
@@ -225,7 +228,47 @@ public class StatelessRealtimeSegmentWriterTest {
     }
   }
 
+  /// With redactRowsInLogs, a message that fails to decode (skipped) or to transform (fails the replay) leaves its
+  /// content out of the logs and of the consumption exception; only the exception class name is reported.
+  @Test
+  public void testRedactRowsInLogsKeepsRowContentOut()
+      throws Exception {
+    String secret = "s3cr3t-row-content";
+    IngestionConfig ingestionConfig = new IngestionConfig();
+    ingestionConfig.setRedactRowsInLogs(true);
+    try (LogCapture logCapture = new LogCapture("org.apache.pinot");
+        Replay replay = replay(3, List.of(records(List.of("0", secret, "2"), false)), ingestionConfig)) {
+      replay.writer().startConsumption();
+      awaitDone(replay.writer());
+      assertTrue(replay.writer().isSuccess());
+      assertEquals(indexedRows(replay.writer()), 2);
+      String output = logCapture.getOutput();
+      assertTrue(output.contains(NumberFormatException.class.getName() + " (details redacted)"), output);
+      assertFalse(output.contains(secret), output);
+    }
+    try (LogCapture logCapture = new LogCapture("org.apache.pinot");
+        Replay replay = replay(3, List.of(records(List.of("0", IntegerDecoder.STRING_PREFIX + secret, "2"), false)),
+            ingestionConfig)) {
+      replay.writer().startConsumption();
+      awaitDone(replay.writer());
+      assertFalse(replay.writer().isSuccess());
+      String stackTrace = ExceptionUtils.getStackTrace(replay.writer().getConsumptionException());
+      assertTrue(stackTrace.contains("Failed to transform the message at offset: 1"), stackTrace);
+      assertTrue(stackTrace.contains("(details redacted)"), stackTrace);
+      assertFalse(stackTrace.contains(secret), stackTrace);
+      String output = logCapture.getOutput();
+      assertTrue(output.contains("Exception in consumer thread"), output);
+      assertFalse(output.contains(secret), output);
+    }
+  }
+
   private static Replay replay(int endOffset, List<MessageBatch<byte[]>> batches)
+      throws Exception {
+    return replay(endOffset, batches, null);
+  }
+
+  private static Replay replay(int endOffset, List<MessageBatch<byte[]>> batches,
+      @Nullable IngestionConfig ingestionConfig)
       throws Exception {
     File root = Files.createTempDirectory(StatelessRealtimeSegmentWriterTest.class.getSimpleName()).toFile();
     TableConfig table = new TableConfigBuilder(TableType.REALTIME).setTableName(RAW_TABLE_NAME).setTimeColumnName("ts")
@@ -236,6 +279,7 @@ public class StatelessRealtimeSegmentWriterTest {
                 StreamConfigProperties.STREAM_CONSUMER_FACTORY_CLASS), ScriptedConsumerFactory.class.getName(),
             StreamConfigProperties.constructStreamProperty(STREAM_TYPE, StreamConfigProperties.STREAM_DECODER_CLASS),
             IntegerDecoder.class.getName(), StreamConfigProperties.SEGMENT_FLUSH_THRESHOLD_ROWS, "1000"))
+        .setIngestionConfig(ingestionConfig)
         .build();
     Schema schema = new Schema.SchemaBuilder().setSchemaName(RAW_TABLE_NAME)
         .addSingleValueDimension("value", DataType.INT)
@@ -284,12 +328,27 @@ public class StatelessRealtimeSegmentWriterTest {
   }
 
   private static MessageBatch<byte[]> records(int start, int end, boolean hasDataLoss) {
-    List<StreamMessage<byte[]>> messages = new ArrayList<>();
+    List<String> payloads = new ArrayList<>();
     for (int offset = start; offset < end; offset++) {
-      messages.add(new BytesStreamMessage(Integer.toString(offset).getBytes(StandardCharsets.UTF_8),
+      payloads.add(Integer.toString(offset));
+    }
+    return records(start, payloads, hasDataLoss);
+  }
+
+  private static MessageBatch<byte[]> records(List<String> payloads, boolean hasDataLoss) {
+    return records(0, payloads, hasDataLoss);
+  }
+
+  /// Returns a batch of the given payloads, at offsets from `start`.
+  private static MessageBatch<byte[]> records(int start, List<String> payloads, boolean hasDataLoss) {
+    List<StreamMessage<byte[]>> messages = new ArrayList<>();
+    for (int i = 0; i < payloads.size(); i++) {
+      int offset = start + i;
+      messages.add(new BytesStreamMessage(payloads.get(i).getBytes(StandardCharsets.UTF_8),
           new StreamMessageMetadata.Builder()
               .setOffset(new LongMsgOffset(offset), new LongMsgOffset(offset + 1)).build()));
     }
+    int end = start + payloads.size();
     return new MessageBatch<>() {
       @Override
       public int getMessageCount() {
@@ -361,8 +420,12 @@ public class StatelessRealtimeSegmentWriterTest {
     }
   }
 
-  /// Stateless integer decoder, exercised through the writer's real StreamDataDecoderImpl and indexing pipeline.
+  /// Stateless integer decoder, exercised through the writer's real StreamDataDecoderImpl and indexing pipeline. A
+  /// payload that is not an integer fails to decode, except one with [#STRING_PREFIX]: its rest is decoded as the
+  /// (INT) value as is, so that the row fails to transform.
   public static class IntegerDecoder extends NoOpDecoder {
+    static final String STRING_PREFIX = "string:";
+
     @Override
     public GenericRow decode(byte[] payload, GenericRow destination) {
       return decode(payload, 0, payload.length, destination);
@@ -370,7 +433,13 @@ public class StatelessRealtimeSegmentWriterTest {
 
     @Override
     public GenericRow decode(byte[] payload, int offset, int length, GenericRow destination) {
-      int value = Integer.parseInt(new String(payload, offset, length, StandardCharsets.UTF_8));
+      String text = new String(payload, offset, length, StandardCharsets.UTF_8);
+      if (text.startsWith(STRING_PREFIX)) {
+        destination.putValue("value", text.substring(STRING_PREFIX.length()));
+        destination.putValue("ts", 1_700_000_000_000L);
+        return destination;
+      }
+      int value = Integer.parseInt(text);
       destination.putValue("value", value);
       destination.putValue("ts", 1_700_000_000_000L + value);
       return destination;

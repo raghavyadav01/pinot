@@ -35,20 +35,30 @@ import org.slf4j.Logger;
 /// - Suppression tracking: Reports count of dropped logs when rate limit is lifted
 /// - Zero Dependencies: Uses a lightweight in-house Token Bucket implementation
 ///
+/// - Redaction: when the ingestion config sets `redactRowsInLogs`, the exception (whose message may contain row
+///   content) is replaced by its class name
+///
 /// **Note:** This class is designed for single-threaded access per instance.
 @NotThreadSafe
 public class ThrottledLogger {
   private final Logger _delegate;
   private final Map<Class<?>, RateLimiter> _rateLimiterMap = new HashMap<>();
   private final double _rateLimitPerMin;
+  private final boolean _redactExceptions;
 
   public ThrottledLogger(Logger delegate, @Nullable IngestionConfig ingestionConfig) {
-    this(delegate, getRateLimitPerMin(ingestionConfig));
+    this(delegate, getRateLimitPerMin(ingestionConfig),
+        ingestionConfig != null && ingestionConfig.isRedactRowsInLogs());
   }
 
   public ThrottledLogger(Logger delegate, double rateLimitPerMin) {
+    this(delegate, rateLimitPerMin, false);
+  }
+
+  private ThrottledLogger(Logger delegate, double rateLimitPerMin, boolean redactExceptions) {
     _delegate = delegate;
     _rateLimitPerMin = rateLimitPerMin;
+    _redactExceptions = redactExceptions;
   }
 
   private static double getRateLimitPerMin(@Nullable IngestionConfig ingestionConfig) {
@@ -67,12 +77,20 @@ public class ThrottledLogger {
   }
 
   private void logWithRateLimit(String msg, Throwable t, BiConsumer<String, Throwable> consumer) {
+    if (_redactExceptions) {
+      logWithRateLimit(msg + " (" + t.getClass().getName() + ", details redacted)", t.getClass(), null, consumer);
+    } else {
+      logWithRateLimit(msg, t.getClass(), t, consumer);
+    }
+  }
+
+  private void logWithRateLimit(String msg, Class<?> exceptionClass, @Nullable Throwable t,
+      BiConsumer<String, Throwable> consumer) {
     if (_rateLimitPerMin <= 0) {
       _delegate.debug(msg, t);
       return;
     }
 
-    Class<?> exceptionClass = t.getClass();
     RateLimiter limiter = _rateLimiterMap.computeIfAbsent(exceptionClass, k -> new RateLimiter(_rateLimitPerMin));
 
     // tryAcquire now automatically handles incrementing the drop count if it returns false

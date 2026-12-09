@@ -46,6 +46,7 @@ import org.apache.pinot.segment.local.realtime.impl.RealtimeSegmentStatsHistory;
 import org.apache.pinot.segment.local.segment.creator.TransformPipeline;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.local.utils.IngestionUtils;
+import org.apache.pinot.segment.local.utils.RedactedException;
 import org.apache.pinot.segment.spi.partition.PartitionFunctionFactory;
 import org.apache.pinot.spi.config.table.ColumnPartitionConfig;
 import org.apache.pinot.spi.config.table.SegmentPartitionConfig;
@@ -126,6 +127,8 @@ public class StatelessRealtimeSegmentWriter implements Closeable {
   private volatile StreamPartitionMsgOffset _currentOffset;
   private final int _fetchTimeoutMs;
   private final TransformPipeline _transformPipeline;
+  // When set, row content is kept out of logs and of the consumption exception, as in the realtime consumer
+  private final boolean _redactRowsInLogs;
   private volatile boolean _isSuccess = false;
   private volatile Throwable _consumptionException;
   // Set by stopConsumption() to end the consumption at the next batch, even if the stream ignores the interrupt
@@ -196,6 +199,7 @@ public class StatelessRealtimeSegmentWriter implements Closeable {
 
     // Initialize mutable segment with configurations
     IngestionConfig ingestionConfig = _tableConfig.getIngestionConfig();
+    _redactRowsInLogs = ingestionConfig != null && ingestionConfig.isRedactRowsInLogs();
     RealtimeSegmentConfig.Builder realtimeSegmentConfigBuilder = new RealtimeSegmentConfig.Builder(indexLoadingConfig)
         .setTableNameWithType(_tableNameWithType)
         .setSegmentName(_segmentName)
@@ -210,7 +214,8 @@ public class StatelessRealtimeSegmentWriter implements Closeable {
         .setConsumerDir(_resourceDataDir.getAbsolutePath())
         .setDropRecordOnPartitionMismatch(ingestionConfig != null
             && ingestionConfig.getStreamIngestionConfig() != null
-            && ingestionConfig.getStreamIngestionConfig().isDropRecordOnPartitionMismatch());
+            && ingestionConfig.getStreamIngestionConfig().isDropRecordOnPartitionMismatch())
+        .setRedactRowsInLogs(_redactRowsInLogs);
 
     setPartitionParameters(realtimeSegmentConfigBuilder, _tableConfig.getIndexingConfig().getSegmentPartitionConfig());
 
@@ -271,7 +276,9 @@ public class StatelessRealtimeSegmentWriter implements Closeable {
   /// Returns whether to fetch and decode the message at `offset` again after a retriable decode failure, reporting it
   /// as the realtime consumer does, minus segment errors.
   private boolean shouldRetryDecode(DecodeRetryTracker decodeRetryTracker, StreamPartitionMsgOffset offset,
-      Exception cause) {
+      Exception decodeException) {
+    // The message of the decoder exception may contain row content
+    Exception cause = RedactedException.redactIfNeeded(decodeException, _redactRowsInLogs);
     long nowMs = now();
     DecodeRetryTracker.Outcome outcome = decodeRetryTracker.onRetriableFailure(nowMs);
     if (outcome == DecodeRetryTracker.Outcome.GIVE_UP_AND_REPORT) {
@@ -341,14 +348,21 @@ public class StatelessRealtimeSegmentWriter implements Closeable {
               // Index message
               GenericRow row = decodedResult.getResult();
               assert row != null;
-              TransformPipeline.Result result = _transformPipeline.processRow(row);
+              TransformPipeline.Result result;
+              try {
+                result = _transformPipeline.processRow(row);
+              } catch (Exception e) {
+                throw new IllegalStateException("Failed to transform the message at offset: " + metadata.getOffset(),
+                    RedactedException.redactIfNeeded(e, _redactRowsInLogs));
+              }
               for (GenericRow transformedRow : result.getTransformedRows()) {
                 _realtimeSegment.index(transformedRow, metadata);
               }
             } else {
               // failOnRowError does not apply to a replay: it rebuilds a range the consumer already committed, and a
               // consumer with failOnRowError never commits past a failed row, so the row was skipped by the consumer
-              _logger.warn("Failed to decode message at offset {}: {}", _currentOffset, decodedResult.getException());
+              _logger.warn("Failed to decode message at offset {}: {}", _currentOffset,
+                  RedactedException.redactIfNeeded(decodedResult.getException(), _redactRowsInLogs));
             }
             currentMessageFetchOffset = metadata.getNextOffset();
           }

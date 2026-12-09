@@ -165,6 +165,8 @@ public class MutableSegmentImpl implements MutableSegment {
   private final boolean _dropRecordOnPartitionMismatch;
   // When set, a failure to index a row throws a RowIndexingException instead of being logged and skipped
   private final boolean _failOnRowError;
+  // When set, exceptions (whose messages may contain row content) are not logged or propagated as causes
+  private final boolean _redactRowsInLogs;
   private final boolean _defaultNullHandlingEnabled;
   private final File _consumerDir;
 
@@ -261,6 +263,7 @@ public class MutableSegmentImpl implements MutableSegment {
     _mainPartitionId = config.getPartitionId();
     _dropRecordOnPartitionMismatch = config.isDropRecordOnPartitionMismatch();
     _failOnRowError = config.isFailOnRowError();
+    _redactRowsInLogs = config.isRedactRowsInLogs();
     _defaultNullHandlingEnabled = config.isNullHandlingEnabled();
     _consumerDir = new File(config.getConsumerDir());
 
@@ -764,9 +767,13 @@ public class MutableSegmentImpl implements MutableSegment {
   private void trackMismatchedPartition(@Nullable IndexContainer indexContainer, int partition,
       @Nullable String partitionValue) {
     if (indexContainer != null && indexContainer._partitions.add(partition)) {
-      // for every partition other than mainPartitionId, log a warning once
-      _logger.warn("Found new partition: {} from partition column: {}, value: {}", partition, _partitionColumn,
-          partitionValue);
+      // for every partition other than mainPartitionId, log a warning once (without the row value when redacting)
+      if (_redactRowsInLogs) {
+        _logger.warn("Found new partition: {} from partition column: {}", partition, _partitionColumn);
+      } else {
+        _logger.warn("Found new partition: {} from partition column: {}, value: {}", partition, _partitionColumn,
+            partitionValue);
+      }
     }
   }
 
@@ -1103,7 +1110,8 @@ public class MutableSegmentImpl implements MutableSegment {
   }
 
   /// Records a failure to index a value. With failOnRowError the failure is thrown instead of logged: the realtime
-  /// consumer stops on it and logs it once.
+  /// consumer stops on it and logs it once. With redactRowsInLogs the logged exception, whose message may contain the
+  /// value, is reduced to its class name.
   private void recordIndexingError(String columnName, IndexType<?, ?, ?> indexType, Exception exception) {
     String indexMetricName = indexType.getPrettyName().toUpperCase(Locale.US);
     if (_serverMetrics != null) {
@@ -1111,9 +1119,15 @@ public class MutableSegmentImpl implements MutableSegment {
       _serverMetrics.addMeteredTableValue(metricKeyName, ServerMeter.INDEXING_FAILURES, 1);
     }
     if (_failOnRowError) {
+      // The realtime consumer redacts the cause if needed
       throw new RowIndexingException(columnName, indexMetricName + "_INDEX_FAILED", exception);
     }
-    _logger.error("Failed to index value for column: {} with index: {}", columnName, indexType, exception);
+    if (_redactRowsInLogs) {
+      _logger.error("Failed to index value for column: {} with index: {} ({}, details redacted)", columnName,
+          indexType, exception.getClass().getName());
+    } else {
+      _logger.error("Failed to index value for column: {} with index: {}", columnName, indexType, exception);
+    }
   }
 
   private void recordIndexingError(String columnName, String indexType) {

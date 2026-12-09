@@ -37,6 +37,9 @@ import org.slf4j.LoggerFactory;
 /// 1. 'x_logtype' - The logtype of the encoded message
 /// 2. 'x_dictVars' - The dictionary variables of the encoded message
 /// 3. 'x_encodedVars' - The encoded variables of the encoded message
+///
+/// Failures are logged with the field name and the exception class only, never the value or the record, which may
+/// carry sensitive content (see the ingestion config `redactRowsInLogs`).
 public class CLPEncodingEnricher implements RecordEnricher {
   private static final Logger LOGGER = LoggerFactory.getLogger(CLPEncodingEnricher.class);
   private final CLPEncodingEnricherConfig _config;
@@ -65,7 +68,8 @@ public class CLPEncodingEnricher implements RecordEnricher {
         }
       }
     } catch (Exception e) {
-      LOGGER.error("Failed to enrich record: {}", record);
+      LOGGER.error("Failed to enrich record with CLP encoded fields: {} ({})", _config.getFields(),
+          e.getClass().getName());
     }
   }
 
@@ -82,12 +86,10 @@ public class CLPEncodingEnricher implements RecordEnricher {
           encodedVars = _clpEncodedMessage.getEncodedVarsAsBoxedLongs();
           dictVars = _clpEncodedMessage.getDictionaryVarsAsStrings();
         } catch (IOException e) {
-          LOGGER.error("Can't encode field with CLP. name: '{}', value: '{}', error: {}", key, valueAsString,
-              e.getMessage());
+          LOGGER.error("Can't encode field with CLP. name: '{}' ({})", key, e.getClass().getName());
         }
       } else {
-        LOGGER.error("Can't encode value of type {} with CLP. name: '{}', value: '{}'",
-            value.getClass().getSimpleName(), key, value);
+        LOGGER.error("Can't encode value of type {} with CLP. name: '{}'", value.getClass().getSimpleName(), key);
       }
     }
 
