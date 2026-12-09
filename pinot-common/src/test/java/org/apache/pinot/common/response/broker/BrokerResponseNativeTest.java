@@ -19,6 +19,7 @@
 package org.apache.pinot.common.response.broker;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.TextNode;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.Set;
@@ -29,6 +30,7 @@ import org.testng.annotations.Test;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNull;
+import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 
 
@@ -175,20 +177,31 @@ public class BrokerResponseNativeTest {
     assertNull(new BrokerResponseNative().getServerStats());
   }
 
-  /// Regression test for backward-compatible deserialization: [BrokerResponseNative] does not
-  /// override `getResponseMetadata()`, so the interface default (marked `@JsonIgnore`) must keep
-  /// `responseMetadata` an unknown property. Otherwise Jackson would treat it as a known setterless
-  /// Map property and try to populate the immutable `Map.of()` default via USE_GETTERS_AS_SETTERS,
-  /// failing with an [UnsupportedOperationException] when a response produced by a newer broker
-  /// (e.g. `BrokerResponseNativeV2`) carries a non-empty `responseMetadata`.
+  /// Response metadata (e.g. carried by a response produced by `BrokerResponseNativeV2`) deserializes into the
+  /// mutable map and round trips; responses without it serialize no `responseMetadata` field.
   @Test
-  public void testResponseMetadataDeserializationCompatibility()
+  public void testResponseMetadataRoundTrip()
       throws IOException {
     String json = "{\"responseMetadata\":{\"note\":\"executed with fallback strategy\","
         + "\"details\":{\"count\":2}},\"numDocsScanned\":5}";
     BrokerResponseNative actual = BrokerResponseNative.fromJsonString(json);
-    // The unknown field is ignored on the legacy impl; other fields still deserialize correctly.
     assertEquals(actual.getNumDocsScanned(), 5);
-    assertTrue(actual.getResponseMetadata().isEmpty());
+    assertEquals(actual.getResponseMetadata().get("note").asText(), "executed with fallback strategy");
+    assertEquals(actual.getResponseMetadata().get("details").get("count").asInt(), 2);
+    // An explicit null is accepted and leaves no metadata
+    BrokerResponseNative nullMetadata =
+        BrokerResponseNative.fromJsonString("{\"responseMetadata\":null,\"numDocsScanned\":5}");
+    assertEquals(nullMetadata.getNumDocsScanned(), 5);
+    assertTrue(nullMetadata.getResponseMetadata().isEmpty());
+
+    BrokerResponseNative response = new BrokerResponseNative();
+    assertFalse(JsonUtils.objectToJsonNode(response).has("responseMetadata"));
+    response.putResponseMetadata("stale", "true");
+    JsonNode roundTrip = JsonUtils.objectToJsonNode(BrokerResponseNative.fromJsonString(response.toJsonString()));
+    assertEquals(roundTrip.path("responseMetadata").path("stale").asText(), "true");
+
+    // The shared constant responses hold no mutable map
+    assertThrows(UnsupportedOperationException.class,
+        () -> BrokerResponseNative.EMPTY_RESULT.getResponseMetadata().put("note", TextNode.valueOf("leak")));
   }
 }

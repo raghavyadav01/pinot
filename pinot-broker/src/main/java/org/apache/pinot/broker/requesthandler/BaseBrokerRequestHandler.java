@@ -65,6 +65,7 @@ import org.apache.pinot.spi.eventlistener.query.BrokerQueryEventListener;
 import org.apache.pinot.spi.eventlistener.query.BrokerQueryEventListenerFactory;
 import org.apache.pinot.spi.exception.BadQueryRequestException;
 import org.apache.pinot.spi.exception.QueryErrorCode;
+import org.apache.pinot.spi.query.QueryThreadContext;
 import org.apache.pinot.spi.trace.RequestContext;
 import org.apache.pinot.spi.utils.CommonConstants.Broker;
 import org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey;
@@ -432,6 +433,15 @@ public abstract class BaseBrokerRequestHandler implements BrokerRequestHandler, 
   protected abstract boolean handleCancel(long queryId, int timeoutMs, Executor executor,
       HttpClientConnectionManager connMgr, Map<String, Integer> serverResponses)
       throws Exception;
+
+  /// Surfaces the generic response metadata registered on the broker during query handling (see
+  /// [QueryThreadContext#addResponseBrokerMetadata]) in the response.
+  protected static void addResponseMetadata(BrokerResponse response) {
+    QueryThreadContext queryThreadContext = QueryThreadContext.getIfAvailable();
+    if (queryThreadContext != null) {
+      queryThreadContext.getExecutionContext().getResponseMetadata().forEach(response::putResponseMetadata);
+    }
+  }
 
   protected static void augmentStatistics(RequestContext statistics, BrokerResponse response) {
     statistics.setNumRowsResultSet(response.getNumRowsResultSet());

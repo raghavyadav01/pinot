@@ -23,6 +23,7 @@ import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.annotation.JsonPropertyOrder;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.google.common.annotations.VisibleForTesting;
 import java.io.IOException;
 import java.util.ArrayList;
@@ -57,10 +58,12 @@ import org.apache.pinot.spi.utils.JsonUtils;
     "servingAcks",
     "offlineThreadMemAllocatedBytes", "realtimeThreadMemAllocatedBytes", "offlineResponseSerMemAllocatedBytes",
     "realtimeResponseSerMemAllocatedBytes", "offlineTotalMemAllocatedBytes", "realtimeTotalMemAllocatedBytes", "pools",
-    "rlsFiltersApplied", "approximatedResult", "groupsTrimmed", "materializedViewQueried", "serverStats"
+    "rlsFiltersApplied", "approximatedResult", "groupsTrimmed", "materializedViewQueried", "serverStats",
+    "responseMetadata"
 })
 @JsonIgnoreProperties(ignoreUnknown = true)
 public class BrokerResponseNative implements BrokerResponse {
+  // Shared constant responses, returned as is by many queries: they must not be modified
   public static final BrokerResponseNative EMPTY_RESULT = BrokerResponseNative.empty();
   public static final BrokerResponseNative NO_TABLE_RESULT =
       new BrokerResponseNative(QueryErrorCode.BROKER_RESOURCE_MISSING);
@@ -133,6 +136,11 @@ public class BrokerResponseNative implements BrokerResponse {
 
   @Nullable
   private String _serverStats;
+
+  // Allocated on the first entry, so that responses without response metadata (including the shared constant responses
+  // above, which must never be given any) hold no mutable map
+  @Nullable
+  private Map<String, JsonNode> _responseMetadata;
 
   public BrokerResponseNative() {
   }
@@ -618,6 +626,32 @@ public class BrokerResponseNative implements BrokerResponse {
   @Override
   public void setTablesQueried(Set<String> tablesQueried) {
     _tablesQueried = tablesQueried;
+  }
+
+  // JsonIgnore(false) re-enables the property: the interface default getter is @JsonIgnore
+  @JsonIgnore(false)
+  @JsonProperty("responseMetadata")
+  @JsonInclude(JsonInclude.Include.NON_EMPTY)
+  @Override
+  public Map<String, JsonNode> getResponseMetadata() {
+    return _responseMetadata != null ? _responseMetadata : Map.of();
+  }
+
+  /// A `null` map (e.g. `"responseMetadata": null` in a payload) clears the metadata.
+  @JsonProperty("responseMetadata")
+  public void setResponseMetadata(@Nullable Map<String, JsonNode> responseMetadata) {
+    _responseMetadata =
+        responseMetadata != null && !responseMetadata.isEmpty() ? new HashMap<>(responseMetadata) : null;
+  }
+
+  /// Not to be called on the shared constant responses (e.g. [#EMPTY_RESULT]): the entry would leak into every query
+  /// that returns them.
+  @Override
+  public void putResponseMetadata(String key, JsonNode value) {
+    if (_responseMetadata == null) {
+      _responseMetadata = new HashMap<>();
+    }
+    _responseMetadata.put(key, value);
   }
 
   @Override

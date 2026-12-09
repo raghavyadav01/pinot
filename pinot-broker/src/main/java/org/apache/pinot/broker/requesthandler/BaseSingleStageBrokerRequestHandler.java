@@ -1183,6 +1183,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     // Set total query processing time
     long totalTimeMs = System.currentTimeMillis() - requestContext.getRequestArrivalTimeMillis();
     brokerResponse.setTimeUsedMs(totalTimeMs);
+    addResponseMetadata(brokerResponse);
     augmentStatistics(requestContext, brokerResponse);
     // include both broker side errorMsgs and server side errorMsgs
     List<QueryProcessingException> brokerExceptions = brokerResponse.getExceptions();
@@ -1754,6 +1755,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     }
     brokerResponse.setTablesQueried(Set.of(TableNameBuilder.extractRawTableName(tableName)));
     brokerResponse.setTimeUsedMs(System.currentTimeMillis() - requestContext.getRequestArrivalTimeMillis());
+    addResponseMetadata(brokerResponse);
     _queryLogger.logQueryCompleted(new QueryLogger.QueryLogParams(requestContext, tableName, brokerResponse,
         QueryLogger.QueryLogParams.QueryEngine.SINGLE_STAGE, requesterIdentity, null, workloadName), queryWasLogged);
     return brokerResponse;
@@ -2400,6 +2402,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     ResultTable resultTable = new ResultTable(dataSchema, rows);
     brokerResponse.setResultTable(resultTable);
     brokerResponse.setTimeUsedMs(System.currentTimeMillis() - requestContext.getRequestArrivalTimeMillis());
+    addResponseMetadata(brokerResponse);
     augmentStatistics(requestContext, brokerResponse);
     if (!pinotQuery.isExplain() && QueryOptionsUtils.shouldDropResults(pinotQuery.getQueryOptions())) {
       brokerResponse.setResultTable(null);
@@ -2941,6 +2944,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     fillEmptyResponseSchema(brokerRequest.getPinotQuery(), viewSplitResponse, schema, database, query);
     long totalTimeMs = System.currentTimeMillis() - requestContext.getRequestArrivalTimeMillis();
     viewSplitResponse.setTimeUsedMs(totalTimeMs);
+    addResponseMetadata(viewSplitResponse);
     augmentStatistics(requestContext, viewSplitResponse);
     viewSplitResponse.setRLSFiltersApplied(rlsFiltersApplied);
     String workloadName = QueryOptionsUtils.getWorkloadName(sqlNodeAndOptions.getOptions());
