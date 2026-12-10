@@ -19,11 +19,14 @@
 package org.apache.pinot.spi.config.instance;
 
 import java.util.Map;
+import javax.annotation.Nullable;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.utils.ReadMode;
 
 
 public interface InstanceDataManagerConfig {
+  /// Config key (under `pinot.server.instance`) of [#getRowIngestionFailureListenerClass].
+  String ROW_INGESTION_FAILURE_LISTENER_CLASS = "row.ingestion.failure.listener.class";
 
   PinotConfiguration getConfig();
 
@@ -92,6 +95,12 @@ public interface InstanceDataManagerConfig {
   boolean shouldCheckCRCOnSegmentLoad();
 
   boolean isDimensionTablePreloadDisabled();
+
+  /// Class name of the `RowIngestionFailureListener` created for each realtime table, or `null` for none.
+  @Nullable
+  default String getRowIngestionFailureListenerClass() {
+    return getConfig().getProperty(ROW_INGESTION_FAILURE_LISTENER_CLASS);
+  }
 
   /// Whether to upload a metadata tar sidecar with each committed REALTIME segment. Needs the direct server-to-store
   /// uploader and non-pauseless consumption; controller-upload commits and pauseless consumption create no sidecars.

@@ -94,6 +94,8 @@ import org.apache.pinot.spi.config.table.ingestion.IngestionConfig;
 import org.apache.pinot.spi.config.table.ingestion.ParallelSegmentConsumptionPolicy;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.readers.GenericRow;
+import org.apache.pinot.spi.ingestion.RowIngestionException;
+import org.apache.pinot.spi.ingestion.RowIngestionFailureListener;
 import org.apache.pinot.spi.metrics.PinotMeter;
 import org.apache.pinot.spi.plugin.PluginManager;
 import org.apache.pinot.spi.stream.ConsumerPartitionState;
@@ -1328,6 +1330,7 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
             // The message carries only the error code and the row coordinates (including the failed offset)
             stopReason = e.getMessage();
             _serverMetrics.addMeteredTableValue(_clientId, ServerMeter.REALTIME_ROW_INGESTION_FAILURES, 1L);
+            notifyRowFailure((RowIngestionException) e);
           }
           _state = State.ERROR;
           _realtimeTableDataManager.addSegmentError(_segmentNameStr, new SegmentErrorInfo(now(), errorMessage, e));
@@ -1911,6 +1914,21 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
       SegmentCompletionProtocol.Response response = _protocolHandler.segmentStoppedConsuming(params);
       _logger.info("Got response {}", response.toJsonString());
       return response;
+    }
+  }
+
+  /// Notifies the row failure listener of the table before the consumer changes state. A failing listener must not
+  /// prevent the consumer from stopping, so its failure is logged and ignored.
+  private void notifyRowFailure(RowIngestionException e) {
+    RowIngestionFailureListener listener = _realtimeTableDataManager.getRowIngestionFailureListener();
+    if (listener == null) {
+      return;
+    }
+    try {
+      listener.onRowFailure(e);
+    } catch (Exception listenerException) {
+      _segmentLogger.error("Row failure listener failed for offset: {}", e.getOffset(), listenerException);
+      _serverMetrics.addMeteredTableValue(_tableNameWithType, ServerMeter.ROW_INGESTION_FAILURE_LISTENER_ERRORS, 1L);
     }
   }
 

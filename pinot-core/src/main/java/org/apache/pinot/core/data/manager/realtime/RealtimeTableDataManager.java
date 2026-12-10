@@ -49,6 +49,7 @@ import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pinot.common.Utils;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
 import org.apache.pinot.common.metrics.ServerGauge;
+import org.apache.pinot.common.metrics.ServerMeter;
 import org.apache.pinot.common.metrics.ServerMetrics;
 import org.apache.pinot.common.restlet.resources.SegmentErrorInfo;
 import org.apache.pinot.common.utils.LLCSegmentName;
@@ -81,6 +82,8 @@ import org.apache.pinot.spi.data.DateTimeFieldSpec;
 import org.apache.pinot.spi.data.DateTimeFormatSpec;
 import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.Schema;
+import org.apache.pinot.spi.ingestion.RowIngestionFailureListener;
+import org.apache.pinot.spi.plugin.PluginManager;
 import org.apache.pinot.spi.stream.StreamConfigProperties;
 import org.apache.pinot.spi.stream.StreamConsumerFactory;
 import org.apache.pinot.spi.stream.StreamMetadataProvider;
@@ -153,6 +156,8 @@ public class RealtimeTableDataManager extends BaseTableDataManager {
   private IngestionDelayTracker _ingestionDelayTracker;
 
   private TableDedupMetadataManager _tableDedupMetadataManager;
+  @Nullable
+  private RowIngestionFailureListener _rowIngestionFailureListener;
   private ServerIngestionOomProtectionManager _serverIngestionOomProtectionManager;
   private boolean _enforceConsumptionInOrder = false;
 
@@ -239,6 +244,8 @@ public class RealtimeTableDataManager extends BaseTableDataManager {
           TableUpsertMetadataManagerFactory.create(_instanceDataManagerConfig.getUpsertConfig(), tableConfig, schema,
               this, _segmentOperationsThrottlerSet);
     }
+
+    _rowIngestionFailureListener = createRowIngestionFailureListener();
 
     _enforceConsumptionInOrder = isEnforceConsumptionInOrder();
     _streamMetadataProviderCache = getStreamMetadataProviderCache();
@@ -358,6 +365,15 @@ public class RealtimeTableDataManager extends BaseTableDataManager {
     } finally {
       if (interrupted) {
         Thread.currentThread().interrupt();
+      }
+    }
+    // Close the listener after the consumers have stopped
+    if (_rowIngestionFailureListener != null) {
+      try {
+        _rowIngestionFailureListener.close();
+      } catch (Exception e) {
+        _logger.error("Caught exception while closing the row ingestion failure listener", e);
+        _serverMetrics.addMeteredTableValue(_tableNameWithType, ServerMeter.ROW_INGESTION_FAILURE_LISTENER_ERRORS, 1L);
       }
     }
   }
@@ -919,6 +935,35 @@ public class RealtimeTableDataManager extends BaseTableDataManager {
 
   public String getServerInstance() {
     return _instanceId;
+  }
+
+  /// Creates and initializes the configured row ingestion failure listener, or returns `null` if none is configured.
+  /// A listener that cannot be created or initialized is not fatal to the table: the failure is logged and metered,
+  /// and the table runs without a listener.
+  @Nullable
+  @VisibleForTesting
+  RowIngestionFailureListener createRowIngestionFailureListener() {
+    String listenerClass = _instanceDataManagerConfig.getRowIngestionFailureListenerClass();
+    if (StringUtils.isEmpty(listenerClass)) {
+      return null;
+    }
+    try {
+      RowIngestionFailureListener listener = PluginManager.get().createInstance(listenerClass);
+      listener.init(_tableNameWithType, _instanceDataManagerConfig.getConfig());
+      return listener;
+    } catch (Exception e) {
+      _logger.error("Caught exception while creating row ingestion failure listener: {}, running without it",
+          listenerClass, e);
+      _serverMetrics.addMeteredTableValue(_tableNameWithType, ServerMeter.ROW_INGESTION_FAILURE_LISTENER_ERRORS, 1L);
+      return null;
+    }
+  }
+
+  /// Returns the listener notified when a consumer of this table stops because of a row failure, or `null` if none is
+  /// configured (or it failed to initialize).
+  @Nullable
+  RowIngestionFailureListener getRowIngestionFailureListener() {
+    return _rowIngestionFailureListener;
   }
 
   @VisibleForTesting

@@ -24,7 +24,9 @@ import com.google.common.cache.RemovalNotification;
 import java.io.File;
 import java.nio.file.Files;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
@@ -38,6 +40,7 @@ import org.apache.commons.lang3.reflect.FieldUtils;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
 import org.apache.pinot.common.metrics.ServerGauge;
+import org.apache.pinot.common.metrics.ServerMeter;
 import org.apache.pinot.common.metrics.ServerMetrics;
 import org.apache.pinot.common.utils.LLCSegmentName;
 import org.apache.pinot.core.realtime.impl.fakestream.FakeStreamConfigUtils;
@@ -52,6 +55,7 @@ import org.apache.pinot.segment.local.utils.SegmentLocks;
 import org.apache.pinot.segment.spi.ImmutableSegment;
 import org.apache.pinot.segment.spi.MutableSegment;
 import org.apache.pinot.segment.spi.SegmentMetadata;
+import org.apache.pinot.spi.config.instance.InstanceDataManagerConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.config.table.UpsertConfig.ConsistencyMode;
@@ -59,6 +63,9 @@ import org.apache.pinot.spi.data.DateTimeFieldSpec;
 import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.Schema;
+import org.apache.pinot.spi.env.PinotConfiguration;
+import org.apache.pinot.spi.ingestion.RowIngestionException;
+import org.apache.pinot.spi.ingestion.RowIngestionFailureListener;
 import org.apache.pinot.spi.stream.StreamConfig;
 import org.apache.pinot.spi.stream.StreamConsumerFactoryProvider;
 import org.apache.pinot.spi.stream.StreamMetadataProvider;
@@ -86,11 +93,13 @@ import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
+import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 
@@ -738,6 +747,90 @@ public class RealtimeTableDataManagerTest {
         PartitionDedupMetadataManager partitionDedupMetadataManager, BooleanSupplier isTableReadyToConsumeData) {
       _beforeConstructionReturns.run();
       return _segment;
+    }
+  }
+
+  /// A row ingestion failure listener that cannot be created or initialized is not fatal to the table: it is logged
+  /// and metered, and the table runs without a listener.
+  @Test
+  public void testRowIngestionFailureListenerInitFailureIsNotFatal()
+      throws Exception {
+    ServerMetrics serverMetrics = mock(ServerMetrics.class);
+    RealtimeTableDataManager tableDataManager = new RealtimeTableDataManager(null);
+    FieldUtils.writeField(tableDataManager, "_serverMetrics", serverMetrics, true);
+    InstanceDataManagerConfig instanceDataManagerConfig = mock(InstanceDataManagerConfig.class);
+    FieldUtils.writeField(tableDataManager, "_instanceDataManagerConfig", instanceDataManagerConfig, true);
+    FieldUtils.writeField(tableDataManager, "_tableNameWithType", "testTable_REALTIME", true);
+    FieldUtils.writeField(tableDataManager, "_logger", LoggerFactory.getLogger(RealtimeTableDataManagerTest.class),
+        true);
+
+    when(instanceDataManagerConfig.getRowIngestionFailureListenerClass()).thenReturn(
+        InitializedListener.class.getName());
+    assertTrue(tableDataManager.createRowIngestionFailureListener() instanceof InitializedListener);
+    when(instanceDataManagerConfig.getRowIngestionFailureListenerClass()).thenReturn(
+        LoggingRowIngestionFailureListener.class.getName());
+    assertTrue(tableDataManager.createRowIngestionFailureListener() instanceof LoggingRowIngestionFailureListener);
+
+    when(instanceDataManagerConfig.getRowIngestionFailureListenerClass()).thenReturn(
+        FailingInitListener.class.getName());
+    assertNull(tableDataManager.createRowIngestionFailureListener());
+    when(instanceDataManagerConfig.getRowIngestionFailureListenerClass()).thenReturn("not.a.ListenerClass");
+    assertNull(tableDataManager.createRowIngestionFailureListener());
+    verify(serverMetrics, times(2)).addMeteredTableValue("testTable_REALTIME",
+        ServerMeter.ROW_INGESTION_FAILURE_LISTENER_ERRORS, 1L);
+  }
+
+  /// The listener is closed once at shutdown, after the consumers are released. A close that throws does not stop
+  /// the table from shutting down; it is logged and metered.
+  @Test
+  public void testRowIngestionFailureListenerClosedAfterConsumersOnShutdown()
+      throws Exception {
+    File indexDir = Files.createTempDirectory("listener-close").toFile();
+    ServerMetrics serverMetrics = mock(ServerMetrics.class);
+    LifecycleTableDataManager table =
+        new LifecycleTableDataManager(indexDir, mock(RealtimeSegmentDataManager.class), false, () -> { });
+    FieldUtils.writeField(table, "_serverMetrics", serverMetrics, true);
+    List<Boolean> releasedAtClose = new ArrayList<>();
+    FieldUtils.writeField(table, "_rowIngestionFailureListener", new RowIngestionFailureListener() {
+      @Override
+      public void onRowFailure(RowIngestionException failure) {
+      }
+
+      @Override
+      public void close() {
+        releasedAtClose.add(table._releasedSegments);
+        throw new IllegalStateException("close failed");
+      }
+    }, true);
+    try {
+      table.shutDown();
+      assertEquals(releasedAtClose, List.of(true));
+      verify(serverMetrics).addMeteredTableValue(table.getTableName(),
+          ServerMeter.ROW_INGESTION_FAILURE_LISTENER_ERRORS, 1L);
+    } finally {
+      FileUtils.deleteDirectory(indexDir);
+    }
+  }
+
+  public static class InitializedListener implements RowIngestionFailureListener {
+    @Override
+    public void init(String tableNameWithType, PinotConfiguration instanceConfig) {
+      assertEquals(tableNameWithType, "testTable_REALTIME");
+    }
+
+    @Override
+    public void onRowFailure(RowIngestionException failure) {
+    }
+  }
+
+  public static class FailingInitListener implements RowIngestionFailureListener {
+    @Override
+    public void init(String tableNameWithType, PinotConfiguration instanceConfig) {
+      throw new IllegalStateException("init failed");
+    }
+
+    @Override
+    public void onRowFailure(RowIngestionException failure) {
     }
   }
 

@@ -93,6 +93,7 @@ import org.apache.pinot.spi.config.table.ingestion.StreamIngestionConfig;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.readers.GenericRow;
 import org.apache.pinot.spi.env.PinotConfiguration;
+import org.apache.pinot.spi.ingestion.RowIngestionException;
 import org.apache.pinot.spi.metrics.PinotMetricUtils;
 import org.apache.pinot.spi.stream.BytesStreamMessage;
 import org.apache.pinot.spi.stream.LongMsgOffset;
@@ -3367,6 +3368,57 @@ public class RealtimeSegmentDataManagerTest {
       Assert.assertFalse(segmentDataManager._postConsumeStoppedReason.contains("row value"));
       verify(serverMetrics).addMeteredTableValue(anyString(), eq(ServerMeter.REALTIME_ROW_INGESTION_FAILURES),
           eq(1L));
+    }
+  }
+
+  @Test
+  public void testRowFailureNotifiesListenerBeforeStateChange()
+      throws Exception {
+    List<String> notifications = new ArrayList<>();
+    try (FakeRealtimeSegmentDataManager segmentDataManager = createRowFailureSegmentManager(true)) {
+      when(segmentDataManager.getTableDataManager().getRowIngestionFailureListener()).thenReturn(failure -> {
+        try {
+          notifications.add(failure.getTableNameWithType() + "|" + failure.getPartition() + "|" + failure.getOffset()
+              + "|" + segmentDataManager._state.get(segmentDataManager) + "|"
+              + segmentDataManager._postConsumeStoppedCalled);
+        } catch (IllegalAccessException e) {
+          throw new RuntimeException(e);
+        }
+      });
+      segmentDataManager._state.set(segmentDataManager, RealtimeSegmentDataManager.State.INITIAL_CONSUMING);
+      segmentDataManager._consumeLoopException =
+          new RowIngestionException(RowIngestionException.Stage.TRANSFORM, "TRANSFORM_FAILED", FIXTURE_TABLE_NAME,
+              PARTITION_GROUP_ID, String.valueOf(FAILED_OFFSET_VALUE), "m", null);
+      segmentDataManager.createPartitionConsumer().run();
+
+      Assert.assertEquals(notifications, List.of(
+          FIXTURE_TABLE_NAME + "|" + PARTITION_GROUP_ID + "|" + FAILED_OFFSET_VALUE + "|INITIAL_CONSUMING|false"));
+      Assert.assertEquals(segmentDataManager._state.get(segmentDataManager), RealtimeSegmentDataManager.State.ERROR);
+      // The stop request carries the error code and the failed offset
+      Assert.assertTrue(segmentDataManager._postConsumeStoppedReason.contains("code=TRANSFORM_FAILED"));
+      Assert.assertTrue(segmentDataManager._postConsumeStoppedReason.contains("offset=" + FAILED_OFFSET_VALUE));
+    }
+  }
+
+  /// A listener that throws does not prevent the consumer from stopping; the failure is metered.
+  @Test
+  public void testThrowingRowFailureListenerStillStopsConsumer()
+      throws Exception {
+    ServerMetrics serverMetrics = mock(ServerMetrics.class);
+    try (FakeRealtimeSegmentDataManager segmentDataManager = createRowFailureSegmentManager(true, serverMetrics)) {
+      when(segmentDataManager.getTableDataManager().getRowIngestionFailureListener()).thenReturn(failure -> {
+        throw new IllegalStateException("listener failed");
+      });
+      segmentDataManager._state.set(segmentDataManager, RealtimeSegmentDataManager.State.INITIAL_CONSUMING);
+      segmentDataManager._consumeLoopException =
+          new RowIngestionException(RowIngestionException.Stage.TRANSFORM, "TRANSFORM_FAILED", FIXTURE_TABLE_NAME,
+              PARTITION_GROUP_ID, String.valueOf(FAILED_OFFSET_VALUE), "m", null);
+      segmentDataManager.createPartitionConsumer().run();
+
+      Assert.assertEquals(segmentDataManager._state.get(segmentDataManager), RealtimeSegmentDataManager.State.ERROR);
+      Assert.assertTrue(segmentDataManager._postConsumeStoppedReason.contains("code=TRANSFORM_FAILED"));
+      verify(serverMetrics).addMeteredTableValue(FIXTURE_TABLE_NAME,
+          ServerMeter.ROW_INGESTION_FAILURE_LISTENER_ERRORS, 1L);
     }
   }
 
