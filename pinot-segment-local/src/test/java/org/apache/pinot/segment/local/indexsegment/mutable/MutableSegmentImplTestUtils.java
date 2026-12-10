@@ -103,6 +103,19 @@ public class MutableSegmentImplTestUtils {
         jsonIndexConfigs, Map.of(), false, null, true, null, null, null, serverMetrics);
   }
 
+  public static MutableSegmentImpl createMutableSegmentImpl(Schema schema, Set<String> invertedIndexColumns,
+      Map<String, JsonIndexConfig> jsonIndexConfigs, @Nullable ServerMetrics serverMetrics, boolean failOnRowError) {
+    return createMutableSegmentImpl(schema, Set.of(), Set.of(), invertedIndexColumns, jsonIndexConfigs, Map.of(),
+        false, null, true, null, null, null, serverMetrics, failOnRowError);
+  }
+
+  public static MutableSegmentImpl createFailOnRowErrorUpsertSegment(Schema schema,
+      Map<String, JsonIndexConfig> jsonIndexConfigs, String timeColumnName,
+      PartitionUpsertMetadataManager partitionUpsertMetadataManager) {
+    return createMutableSegmentImpl(schema, Set.of(), Set.of(), Set.of(), jsonIndexConfigs, Map.of(), false, null, true,
+        timeColumnName, partitionUpsertMetadataManager, null, null, true);
+  }
+
   public static MutableSegmentImpl createMutableSegmentImplWithVectorIndexConfigs(Schema schema,
       Set<String> noDictionaryColumns,
       Set<String> varLengthDictionaryColumns, Set<String> invertedIndexColumns,
@@ -128,7 +141,18 @@ public class MutableSegmentImplTestUtils {
       boolean aggregateMetrics, @Nullable List<AggregationConfig> aggregationConfigs, boolean nullHandlingEnabled,
       @Nullable String timeColumnName, @Nullable PartitionUpsertMetadataManager partitionUpsertMetadataManager,
       @Nullable PartitionDedupMetadataManager partitionDedupMetadataManager, @Nullable ServerMetrics serverMetrics) {
+    return createMutableSegmentImpl(schema, noDictionaryColumns, varLengthDictionaryColumns, invertedIndexColumns,
+        jsonIndexConfigs, vectorIndexConfigs, aggregateMetrics, aggregationConfigs, nullHandlingEnabled,
+        timeColumnName, partitionUpsertMetadataManager, partitionDedupMetadataManager, serverMetrics, false);
+  }
 
+  private static MutableSegmentImpl createMutableSegmentImpl(Schema schema, Set<String> noDictionaryColumns,
+      Set<String> varLengthDictionaryColumns, Set<String> invertedIndexColumns,
+      Map<String, JsonIndexConfig> jsonIndexConfigs, Map<String, VectorIndexConfig> vectorIndexConfigs,
+      boolean aggregateMetrics, @Nullable List<AggregationConfig> aggregationConfigs, boolean nullHandlingEnabled,
+      @Nullable String timeColumnName, @Nullable PartitionUpsertMetadataManager partitionUpsertMetadataManager,
+      @Nullable PartitionDedupMetadataManager partitionDedupMetadataManager, @Nullable ServerMetrics serverMetrics,
+      boolean failOnRowError) {
     RealtimeSegmentStatsHistory statsHistory = mock(RealtimeSegmentStatsHistory.class);
     when(statsHistory.getEstimatedCardinality(anyString())).thenReturn(200);
     when(statsHistory.getEstimatedAvgColSize(anyString())).thenReturn(32);
@@ -154,6 +178,7 @@ public class MutableSegmentImplTestUtils {
         .setDefaultNullHandlingEnabled(nullHandlingEnabled)
         .setPartitionUpsertMetadataManager(partitionUpsertMetadataManager)
         .setPartitionDedupMetadataManager(partitionDedupMetadataManager)
+        .setFailOnRowError(failOnRowError)
         .setConsumerDir(TEMP_DIR.getAbsolutePath() + "/" + UUID.randomUUID() + "/consumerDir");
 
     for (Map.Entry<String, JsonIndexConfig> entry : jsonIndexConfigs.entrySet()) {

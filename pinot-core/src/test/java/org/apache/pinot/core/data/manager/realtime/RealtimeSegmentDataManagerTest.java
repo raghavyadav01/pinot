@@ -103,6 +103,8 @@ import org.apache.pinot.spi.stream.PartitionGroupConsumptionStatus;
 import org.apache.pinot.spi.stream.PermanentConsumerException;
 import org.apache.pinot.spi.stream.RetriableDecodeException;
 import org.apache.pinot.spi.stream.StreamConfigProperties;
+import org.apache.pinot.spi.stream.StreamDataDecoder;
+import org.apache.pinot.spi.stream.StreamDataDecoderResult;
 import org.apache.pinot.spi.stream.StreamMessage;
 import org.apache.pinot.spi.stream.StreamMessageDecoder;
 import org.apache.pinot.spi.stream.StreamMessageMetadata;
@@ -3164,6 +3166,210 @@ public class RealtimeSegmentDataManagerTest {
     }
   }
 
+  // Row ingestion failure contract (failOnRowError)
+
+  private static final String SECRET = "s3cr3t-row-content-9b2f";
+  private static final long FAILED_OFFSET_VALUE = START_OFFSET_VALUE + 1;
+  // Table name of the fixture table config, which the consumer reports in row failures
+  private static final String FIXTURE_TABLE_NAME = "Coffee_REALTIME";
+
+  private FakeRealtimeSegmentDataManager createRowFailureSegmentManager(boolean failOnRowError)
+      throws Exception {
+    return createRowFailureSegmentManager(failOnRowError,
+        new ServerMetrics(PinotMetricUtils.getPinotMetricsRegistry()));
+  }
+
+  private FakeRealtimeSegmentDataManager createRowFailureSegmentManager(boolean failOnRowError,
+      ServerMetrics serverMetrics)
+      throws Exception {
+    TableConfig tableConfig = createTableConfig();
+    IngestionConfig ingestionConfig = new IngestionConfig();
+    ingestionConfig.setFailOnRowError(failOnRowError);
+    tableConfig.setIngestionConfig(ingestionConfig);
+    FakeRealtimeSegmentDataManager segmentDataManager =
+        createFakeSegmentManager(true, new TimeSupplier(), null, null, tableConfig, serverMetrics);
+    // Messages carry the decoded row directly; any other payload fails to decode with the payload in the message
+    StreamDataDecoder decoder = message -> message.getValue() instanceof GenericRow
+        ? new StreamDataDecoderResult((GenericRow) message.getValue(), null)
+        : new StreamDataDecoderResult(null, new IllegalArgumentException("Cannot decode: " + message.getValue()));
+    Field decoderField = RealtimeSegmentDataManager.class.getDeclaredField("_streamDataDecoder");
+    decoderField.setAccessible(true);
+    decoderField.set(segmentDataManager, decoder);
+    return segmentDataManager;
+  }
+
+  private static GenericRow validRow(long metricValue) {
+    GenericRow row = new GenericRow();
+    row.putValue("m", metricValue);
+    row.putValue("d", "dim");
+    row.putValue("minutesSinceEpoch", 1000L);
+    return row;
+  }
+
+  /// A row whose LONG metric cannot be converted, so the data type transformer fails on column `m`.
+  private static GenericRow untransformableRow() {
+    GenericRow row = validRow(0);
+    row.putValue("m", SECRET);
+    return row;
+  }
+
+  /// Returns a batch of three messages starting at [#START_OFFSET_VALUE], the middle one carrying `middlePayload`.
+  private static MessageBatch<Object> batchWithMiddle(Object middlePayload) {
+    List<Object> payloads = List.of(validRow(1), middlePayload, validRow(3));
+    return new MessageBatch<>() {
+      @Override
+      public int getMessageCount() {
+        return payloads.size();
+      }
+
+      @Override
+      public StreamMessage<Object> getStreamMessage(int index) {
+        long offset = START_OFFSET_VALUE + index;
+        return new StreamMessage<>(null, payloads.get(index), 10, new StreamMessageMetadata.Builder()
+            .setOffset(new LongMsgOffset(offset), new LongMsgOffset(offset + 1)).build());
+      }
+
+      @Override
+      public StreamPartitionMsgOffset getOffsetOfNextBatch() {
+        return new LongMsgOffset(START_OFFSET_VALUE + payloads.size());
+      }
+
+      @Override
+      public long getSizeInBytes() {
+        return 30;
+      }
+    };
+  }
+
+  private static void processStreamEvents(RealtimeSegmentDataManager segmentDataManager, MessageBatch<?> batch)
+      throws Throwable {
+    Method method =
+        RealtimeSegmentDataManager.class.getDeclaredMethod("processStreamEvents", MessageBatch.class, long.class,
+            boolean.class);
+    method.setAccessible(true);
+    try {
+      method.invoke(segmentDataManager, batch, 0L, false);
+    } catch (InvocationTargetException e) {
+      throw e.getCause();
+    }
+  }
+
+  private static long currentOffset(RealtimeSegmentDataManager segmentDataManager) {
+    return ((LongMsgOffset) segmentDataManager.getCurrentOffset()).getOffset();
+  }
+
+  @DataProvider
+  public Object[][] rowFailureStages() {
+    return new Object[][]{
+        {RowIngestionException.Stage.DECODE}, {RowIngestionException.Stage.TRANSFORM},
+        {RowIngestionException.Stage.INDEX}
+    };
+  }
+
+  /// Sets up the middle message of the batch to fail at the given stage and returns that batch.
+  private static MessageBatch<Object> failingBatch(FakeRealtimeSegmentDataManager segmentDataManager,
+      RowIngestionException.Stage stage)
+      throws Exception {
+    switch (stage) {
+      case DECODE:
+        return batchWithMiddle(SECRET);
+      case TRANSFORM:
+        return batchWithMiddle(untransformableRow());
+      case INDEX:
+        // Fail indexing the middle row the way a mutable index does, then delegate to the real segment
+        MutableSegmentImpl realSegment = (MutableSegmentImpl) segmentDataManager.getSegment();
+        MutableSegmentImpl segment = spy(realSegment);
+        doAnswer(invocation -> {
+          GenericRow row = invocation.getArgument(0);
+          if (Long.valueOf(2).equals(row.getValue("m"))) {
+            throw new IllegalStateException("Cannot index value: " + SECRET);
+          }
+          return invocation.callRealMethod();
+        }).when(segment).index(any(GenericRow.class), any());
+        segmentDataManager.setRealtimeSegment(segment);
+        return batchWithMiddle(validRow(2));
+      default:
+        throw new IllegalStateException();
+    }
+  }
+
+  @Test(dataProvider = "rowFailureStages")
+  public void testFailOnRowErrorStopsBeforeOffsetAdvances(RowIngestionException.Stage stage)
+      throws Throwable {
+    try (FakeRealtimeSegmentDataManager segmentDataManager = createRowFailureSegmentManager(true)) {
+      MessageBatch<Object> batch = failingBatch(segmentDataManager, stage);
+      RowIngestionException e = null;
+      try {
+        processStreamEvents(segmentDataManager, batch);
+      } catch (RowIngestionException rowIngestionException) {
+        e = rowIngestionException;
+      }
+      Assert.assertNotNull(e, "Expected a typed row failure at stage: " + stage);
+      Assert.assertEquals(e.getStage(), stage);
+      Assert.assertEquals(e.getTableNameWithType(), FIXTURE_TABLE_NAME);
+      Assert.assertEquals(e.getPartition(), PARTITION_GROUP_ID);
+      Assert.assertEquals(e.getOffset(), String.valueOf(FAILED_OFFSET_VALUE));
+      Assert.assertNotNull(e.getCause());
+      if (stage == RowIngestionException.Stage.TRANSFORM) {
+        Assert.assertEquals(e.getErrorCode(), "TRANSFORM_FAILED");
+      }
+      // The failed row is not consumed: the offset stays on it and only the row before it is indexed
+      Assert.assertEquals(currentOffset(segmentDataManager), FAILED_OFFSET_VALUE);
+      Assert.assertEquals(segmentDataManager.getSegment().getNumDocsIndexed(), 1);
+    }
+  }
+
+  /// failOnRowError takes precedence over the stream config stopOnDecodeError: a decode failure stops with the typed
+  /// failure, not with the plain stopOnDecodeError exception.
+  @Test
+  public void testFailOnRowErrorTakesPrecedenceOverStopOnDecodeError()
+      throws Throwable {
+    try (FakeRealtimeSegmentDataManager segmentDataManager = createRowFailureSegmentManager(true)) {
+      Field stopOnDecodeErrorField = RealtimeSegmentDataManager.class.getDeclaredField("_stopOnDecodeError");
+      stopOnDecodeErrorField.setAccessible(true);
+      stopOnDecodeErrorField.set(segmentDataManager, true);
+      RowIngestionException e = Assert.expectThrows(RowIngestionException.class,
+          () -> processStreamEvents(segmentDataManager, failingBatch(segmentDataManager,
+              RowIngestionException.Stage.DECODE)));
+      Assert.assertEquals(e.getStage(), RowIngestionException.Stage.DECODE);
+      Assert.assertEquals(currentOffset(segmentDataManager), FAILED_OFFSET_VALUE);
+    }
+  }
+
+  @Test(dataProvider = "rowFailureStages")
+  public void testRowErrorSkippedWhenFailOnRowErrorDisabled(RowIngestionException.Stage stage)
+      throws Throwable {
+    try (FakeRealtimeSegmentDataManager segmentDataManager = createRowFailureSegmentManager(false)) {
+      processStreamEvents(segmentDataManager, failingBatch(segmentDataManager, stage));
+      Assert.assertEquals(currentOffset(segmentDataManager), START_OFFSET_VALUE + 3);
+      Assert.assertEquals(segmentDataManager.getSegment().getNumDocsIndexed(), 2);
+    }
+  }
+
+  /// A row failure stops the consumer: the segment goes to ERROR, the stop request carries the error code and the
+  /// failed offset (never a row value), and the row failure meter is bumped once.
+  @Test
+  public void testRowFailureStopsConsumerWithTypedReason()
+      throws Exception {
+    ServerMetrics serverMetrics = mock(ServerMetrics.class);
+    try (FakeRealtimeSegmentDataManager segmentDataManager = createRowFailureSegmentManager(true, serverMetrics)) {
+      segmentDataManager._state.set(segmentDataManager, RealtimeSegmentDataManager.State.INITIAL_CONSUMING);
+      segmentDataManager._consumeLoopException =
+          new RowIngestionException(RowIngestionException.Stage.TRANSFORM, "TRANSFORM_FAILED", FIXTURE_TABLE_NAME,
+              PARTITION_GROUP_ID, String.valueOf(FAILED_OFFSET_VALUE), "m", new RuntimeException("row value"));
+      segmentDataManager.createPartitionConsumer().run();
+
+      Assert.assertEquals(segmentDataManager._state.get(segmentDataManager), RealtimeSegmentDataManager.State.ERROR);
+      Assert.assertEquals(segmentDataManager._postConsumeStoppedReason,
+          segmentDataManager._consumeLoopException.getMessage());
+      Assert.assertTrue(segmentDataManager._postConsumeStoppedReason.contains("code=TRANSFORM_FAILED"));
+      Assert.assertTrue(segmentDataManager._postConsumeStoppedReason.contains("offset=" + FAILED_OFFSET_VALUE));
+      Assert.assertFalse(segmentDataManager._postConsumeStoppedReason.contains("row value"));
+      verify(serverMetrics).addMeteredTableValue(anyString(), eq(ServerMeter.REALTIME_ROW_INGESTION_FAILURES),
+          eq(1L));
+    }
+  }
+
   // Implementing Closeable to make it easier to use in try-with-resources
   public static class FakeRealtimeSegmentDataManager extends RealtimeSegmentDataManager implements Closeable {
 
@@ -3195,6 +3401,11 @@ public class RealtimeSegmentDataManagerTest {
     private boolean _notifySegmentBuildFailedWithDeterministicErrorCalled = false;
     public boolean _throwExceptionFromConsume = false;
     public boolean _postConsumeStoppedCalled = false;
+    @Nullable
+    public String _postConsumeStoppedReason;
+    // When set, the stubbed consume loop throws this instead of consuming
+    @Nullable
+    public Throwable _consumeLoopException;
     public int _postConsumeStoppedAttempts = 0;
     public SegmentCompletionProtocol.ControllerResponseStatus _stopConsumedResponseStatus =
         SegmentCompletionProtocol.ControllerResponseStatus.PROCESSED;
@@ -3342,6 +3553,9 @@ public class RealtimeSegmentDataManagerTest {
         throws Exception {
       _consumeLoopStarted.countDown();
       if (_stubConsumeLoop) {
+        if (_consumeLoopException instanceof RuntimeException) {
+          throw (RuntimeException) _consumeLoopException;
+        }
         if (_throwExceptionFromConsume) {
           throw new PermanentConsumerException(new Throwable("Offset out of range"));
         }
@@ -3366,6 +3580,7 @@ public class RealtimeSegmentDataManagerTest {
     @Override
     protected void postStopConsumedMsg(String reason) {
       _postConsumeStoppedCalled = true;
+      _postConsumeStoppedReason = reason;
     }
 
     public void invokePostStopConsumedMsg(String reason) {

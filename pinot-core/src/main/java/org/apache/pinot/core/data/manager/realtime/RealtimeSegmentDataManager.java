@@ -63,6 +63,7 @@ import org.apache.pinot.segment.local.data.manager.SegmentDataManager;
 import org.apache.pinot.segment.local.dedup.DedupContext;
 import org.apache.pinot.segment.local.dedup.PartitionDedupMetadataManager;
 import org.apache.pinot.segment.local.indexsegment.mutable.MutableSegmentImpl;
+import org.apache.pinot.segment.local.indexsegment.mutable.RowIndexingException;
 import org.apache.pinot.segment.local.io.writer.impl.DirectMemoryManager;
 import org.apache.pinot.segment.local.io.writer.impl.MmapMemoryManager;
 import org.apache.pinot.segment.local.realtime.DecodeRetryTracker;
@@ -300,6 +301,9 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
 
   // Cache stopOnDecodeError configuration as class member to avoid repeated lookups
   private final boolean _stopOnDecodeError;
+  // When set, the first row that fails to decode, transform or index stops consumption (typed RowIngestionException)
+  // before its offset is consumed
+  private final boolean _failOnRowError;
   private long _startTimeMs = 0;
   private final IdleTimer _idleTimer = new IdleTimer();
   private final String _segmentNameStr;
@@ -823,6 +827,11 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
             numDecodeRetries);
       }
       if (decodedRow.getException() != null) {
+        // failOnRowError takes precedence over the stream config stopOnDecodeError: both stop on the row, but only
+        // failOnRowError stops with the typed failure and covers the transform and index stages too
+        if (_failOnRowError) {
+          throw rowIngestionFailure(RowIngestionException.Stage.DECODE, offset, decodedRow.getException());
+        }
         String errorMessage = "Stopping consumption due to decode error at offset: " + offset;
         if (_stopOnDecodeError) {
           _segmentLogger.error(errorMessage, decodedRow.getException());
@@ -848,6 +857,9 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
         try {
           result = _transformPipeline.processRow(decodedRow.getResult());
         } catch (Exception e) {
+          if (_failOnRowError) {
+            throw rowIngestionFailure(RowIngestionException.Stage.TRANSFORM, offset, e);
+          }
           _numRowsErrored++;
           _numBytesDropped += rowSizeInBytes;
           String errorMessage = "Caught exception while transforming the record at offset: " + offset + " , row: "
@@ -894,6 +906,12 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
                 _serverMetrics.addMeteredGlobalValue(ServerMeter.REALTIME_BYTES_CONSUMED, recordSerializedValueLength);
               }
             } catch (Exception e) {
+              // NOTE: When a transformed row of a message that fans out into several rows (e.g. complex type unnesting)
+              //       fails, the rows of the message before it are already indexed (and queryable). The offset of the
+              //       message is not consumed, so they are indexed again by the replacement consuming segment.
+              if (_failOnRowError) {
+                throw rowIngestionFailure(RowIngestionException.Stage.INDEX, offset, e);
+              }
               _numRowsErrored++;
               _numBytesDropped += rowSizeInBytes;
               String errorMessage =
@@ -1035,6 +1053,20 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
   /// Whether a force commit ends the segment at the next end criteria check (only in INITIAL_CONSUMING).
   private boolean forceCommitEndsSegment() {
     return _state == State.INITIAL_CONSUMING && _forceCommitMessageReceived;
+  }
+
+  /// Builds the typed failure for a row that failed at the given stage. The result carries only coordinates and an
+  /// error code, with the original failure as cause.
+  private RowIngestionException rowIngestionFailure(RowIngestionException.Stage stage,
+      StreamPartitionMsgOffset offset, Exception e) {
+    String column = null;
+    String errorCode = stage + "_FAILED";
+    if (e instanceof RowIndexingException) {
+      column = ((RowIndexingException) e).getColumn();
+      errorCode = ((RowIndexingException) e).getErrorCode();
+    }
+    return new RowIngestionException(stage, errorCode, _tableNameWithType, _partitionGroupId, offset.toString(),
+        column, e);
   }
 
   @VisibleForTesting
@@ -1291,10 +1323,16 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
         } else {
           String errorMessage = "Exception while in work";
           _segmentLogger.error(errorMessage, e);
+          String stopReason = e.getClass().getName();
+          if (e instanceof RowIngestionException) {
+            // The message carries only the error code and the row coordinates (including the failed offset)
+            stopReason = e.getMessage();
+            _serverMetrics.addMeteredTableValue(_clientId, ServerMeter.REALTIME_ROW_INGESTION_FAILURES, 1L);
+          }
           _state = State.ERROR;
           _realtimeTableDataManager.addSegmentError(_segmentNameStr, new SegmentErrorInfo(now(), errorMessage, e));
           _serverMetrics.setValueOfTableGauge(_clientId, ServerGauge.LLC_PARTITION_CONSUMING, 0);
-          postStopConsumedMsg(e.getClass().getName());
+          postStopConsumedMsg(stopReason);
           return;
         }
       }
@@ -2263,6 +2301,7 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
     _trackFilteredMessageOffsets = ingestionConfig != null && ingestionConfig.getStreamIngestionConfig() != null
         && ingestionConfig.getStreamIngestionConfig().isTrackFilteredMessageOffsets();
     _parallelSegmentConsumptionPolicy = getParallelConsumptionPolicy();
+    _failOnRowError = ingestionConfig != null && ingestionConfig.isFailOnRowError();
 
     String timeColumnName = tableConfig.getValidationConfig().getTimeColumnName();
     // TODO Validate configs
@@ -2357,6 +2396,7 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
         .setPartitionDedupMetadataManager(partitionDedupMetadataManager)
         .setConsumerDir(consumerDir)
         .setTextIndexConfig(consumingIndexLoadingConfig.getMultiColTextIndexConfig())
+        .setFailOnRowError(_failOnRowError)
         .setDropRecordOnPartitionMismatch(ingestionConfig != null
             && ingestionConfig.getStreamIngestionConfig() != null
             && ingestionConfig.getStreamIngestionConfig().isDropRecordOnPartitionMismatch());

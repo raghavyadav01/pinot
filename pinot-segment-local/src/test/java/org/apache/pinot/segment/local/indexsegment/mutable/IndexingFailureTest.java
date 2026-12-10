@@ -21,18 +21,27 @@ package org.apache.pinot.segment.local.indexsegment.mutable;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.apache.pinot.common.metrics.ServerMeter;
 import org.apache.pinot.common.metrics.ServerMetrics;
 import org.apache.pinot.segment.local.PinotBuffersAfterMethodCheckRule;
+import org.apache.pinot.segment.local.data.manager.TableDataManager;
+import org.apache.pinot.segment.local.upsert.PartitionUpsertMetadataManager;
+import org.apache.pinot.segment.local.upsert.TableUpsertMetadataManagerFactory;
 import org.apache.pinot.segment.spi.index.reader.JsonIndexReader;
 import org.apache.pinot.spi.config.table.JsonIndexConfig;
+import org.apache.pinot.spi.config.table.TableConfig;
+import org.apache.pinot.spi.config.table.TableType;
+import org.apache.pinot.spi.config.table.UpsertConfig;
 import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.readers.GenericRow;
+import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.stream.StreamMessageMetadata;
 import org.apache.pinot.spi.utils.JsonUtils;
+import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
@@ -42,7 +51,9 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.matches;
 import static org.mockito.Mockito.*;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 
 
 public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
@@ -52,19 +63,20 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
   private static final String JSON_COL = "json_col";
   private static final StreamMessageMetadata METADATA = mock(StreamMessageMetadata.class);
 
+  private Schema _schema;
   private MutableSegmentImpl _mutableSegment;
   private ServerMetrics _serverMetrics;
 
   @BeforeMethod
   public void setup() {
-    Schema schema = new Schema.SchemaBuilder().addSingleValueDimension(INT_COL, FieldSpec.DataType.INT)
+    _schema = new Schema.SchemaBuilder().addSingleValueDimension(INT_COL, FieldSpec.DataType.INT)
         .addSingleValueDimension(STRING_COL, FieldSpec.DataType.STRING)
         .addSingleValueDimension(JSON_COL, FieldSpec.DataType.JSON)
         .setSchemaName(TABLE_NAME)
         .build();
     _serverMetrics = mock(ServerMetrics.class);
     _mutableSegment =
-        MutableSegmentImplTestUtils.createMutableSegmentImpl(schema, Set.of(), Set.of(),
+        MutableSegmentImplTestUtils.createMutableSegmentImpl(_schema, Set.of(), Set.of(),
             new HashSet<>(Arrays.asList(INT_COL, STRING_COL)),
             Map.of(JSON_COL, new JsonIndexConfig()), _serverMetrics);
   }
@@ -72,6 +84,100 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
   @AfterMethod
   public void tearDown() {
     _mutableSegment.destroy();
+  }
+
+  private MutableSegmentImpl createFailOnRowErrorSegment() {
+    return MutableSegmentImplTestUtils.createMutableSegmentImpl(_schema, Set.of(INT_COL, STRING_COL),
+        Map.of(JSON_COL, new JsonIndexConfig()), _serverMetrics, true);
+  }
+
+  private static GenericRow row(int intValue, String stringValue, String jsonValue) {
+    GenericRow row = new GenericRow();
+    row.putValue(INT_COL, intValue);
+    row.putValue(STRING_COL, stringValue);
+    row.putValue(JSON_COL, jsonValue);
+    return row;
+  }
+
+  @Test
+  public void testIndexFailureThrowsTypedWhenFailOnRowError()
+      throws IOException {
+    MutableSegmentImpl mutableSegment = createFailOnRowErrorSegment();
+    try {
+      mutableSegment.index(row(0, "a", "{\"valid\": \"json\"}"), METADATA);
+      RowIndexingException e = expectThrows(RowIndexingException.class,
+          () -> mutableSegment.index(row(1, "b", "{\"truncatedJson..."), METADATA));
+      assertEquals(e.getColumn(), JSON_COL);
+      assertEquals(e.getErrorCode(), "JSON_INDEX_FAILED");
+      assertNotNull(e.getCause());
+      // The failed row is never counted, so it never becomes visible to queries
+      assertEquals(mutableSegment.getNumDocsIndexed(), 1);
+    } finally {
+      mutableSegment.destroy();
+    }
+  }
+
+  @Test
+  public void testDictionaryNullValueThrowsTypedWhenFailOnRowError()
+      throws IOException {
+    MutableSegmentImpl mutableSegment = createFailOnRowErrorSegment();
+    try {
+      GenericRow nullStringRow = row(0, null, "{\"valid\": \"json\"}");
+      nullStringRow.addNullValueField(STRING_COL);
+      RowIndexingException e =
+          expectThrows(RowIndexingException.class, () -> mutableSegment.index(nullStringRow, METADATA));
+      assertEquals(e.getColumn(), STRING_COL);
+      assertEquals(e.getErrorCode(), "DICTIONARY_NULL_VALUE");
+      assertEquals(mutableSegment.getNumDocsIndexed(), 0);
+    } finally {
+      mutableSegment.destroy();
+    }
+  }
+
+  /// With upsert consistency mode SYNC the row is indexed before the primary key metadata is updated, so a row that
+  /// fails to index leaves the key on its previous document.
+  @Test
+  public void testUpsertIndexFailureLeavesPrimaryKeyMetadataUntouched()
+      throws IOException {
+    String timeCol = "ts";
+    Schema schema = new Schema.SchemaBuilder().setSchemaName(TABLE_NAME)
+        .addSingleValueDimension(INT_COL, FieldSpec.DataType.INT)
+        .addSingleValueDimension(JSON_COL, FieldSpec.DataType.JSON)
+        .addDateTime(timeCol, FieldSpec.DataType.LONG, "1:MILLISECONDS:EPOCH", "1:MILLISECONDS")
+        .setPrimaryKeyColumns(List.of(INT_COL))
+        .build();
+    UpsertConfig upsertConfig = new UpsertConfig(UpsertConfig.Mode.FULL);
+    upsertConfig.setConsistencyMode(UpsertConfig.ConsistencyMode.SYNC);
+    TableConfig tableConfig = new TableConfigBuilder(TableType.REALTIME).setTableName(TABLE_NAME)
+        .setTimeColumnName(timeCol)
+        .setUpsertConfig(upsertConfig)
+        .build();
+    PartitionUpsertMetadataManager partitionUpsertMetadataManager =
+        TableUpsertMetadataManagerFactory.create(new PinotConfiguration(), tableConfig, schema,
+            mock(TableDataManager.class), null).getOrCreatePartitionManager(0);
+    MutableSegmentImpl mutableSegment = MutableSegmentImplTestUtils.createFailOnRowErrorUpsertSegment(schema,
+        Map.of(JSON_COL, new JsonIndexConfig()), timeCol, partitionUpsertMetadataManager);
+    try {
+      GenericRow validRow = new GenericRow();
+      validRow.putValue(INT_COL, 1);
+      validRow.putValue(JSON_COL, "{\"valid\": \"json\"}");
+      validRow.putValue(timeCol, 1000L);
+      mutableSegment.index(validRow, METADATA);
+
+      GenericRow failingRow = new GenericRow();
+      failingRow.putValue(INT_COL, 1);
+      failingRow.putValue(JSON_COL, "{\"truncatedJson...");
+      failingRow.putValue(timeCol, 2000L);
+      expectThrows(RowIndexingException.class, () -> mutableSegment.index(failingRow, METADATA));
+
+      // The key still points at the first document, which stays valid; the failed row never became a document
+      assertEquals(mutableSegment.getNumDocsIndexed(), 1);
+      assertEquals(mutableSegment.getValidDocIds().getMutableRoaringBitmap().toArray(), new int[]{0});
+    } finally {
+      mutableSegment.destroy();
+      partitionUpsertMetadataManager.stop();
+      partitionUpsertMetadataManager.close();
+    }
   }
 
   @Test

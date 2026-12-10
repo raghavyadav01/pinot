@@ -72,6 +72,7 @@ public class RealtimeSegmentConfig {
   @Nullable
   private final MultiColumnTextIndexConfig _multiColIndexConfig;
   private final boolean _dropRecordOnPartitionMismatch;
+  private final boolean _failOnRowError;
 
   // TODO: Clean up this constructor. Most of these things can be extracted from tableConfig.
 
@@ -99,7 +100,8 @@ public class RealtimeSegmentConfig {
       @Nullable PartitionDedupMetadataManager partitionDedupMetadataManager,
       String consumerDir,
       @Nullable MultiColumnTextIndexConfig textIndexConfig,
-      boolean dropRecordOnPartitionMismatch) {
+      boolean dropRecordOnPartitionMismatch,
+      boolean failOnRowError) {
     _tableNameWithType = tableNameWithType;
     _segmentName = segmentName;
     _streamName = streamName;
@@ -123,6 +125,7 @@ public class RealtimeSegmentConfig {
     _consumerDir = consumerDir;
     _multiColIndexConfig = textIndexConfig;
     _dropRecordOnPartitionMismatch = dropRecordOnPartitionMismatch;
+    _failOnRowError = failOnRowError;
   }
 
   public String getTableNameWithType() {
@@ -222,6 +225,12 @@ public class RealtimeSegmentConfig {
     return _dropRecordOnPartitionMismatch;
   }
 
+  /// Whether a failure to index a row (dictionary or any index) throws a typed row indexing exception instead of being
+  /// recorded and skipped.
+  public boolean isFailOnRowError() {
+    return _failOnRowError;
+  }
+
   public static class Builder {
     private String _tableNameWithType;
     private String _segmentName;
@@ -248,6 +257,7 @@ public class RealtimeSegmentConfig {
     private String _consumerDir;
     private MultiColumnTextIndexConfig _textIndexConfig;
     private boolean _dropRecordOnPartitionMismatch;
+    private boolean _failOnRowError;
 
     public Builder() {
       _indexConfigByCol = new HashMap<>();
@@ -414,6 +424,11 @@ public class RealtimeSegmentConfig {
       return this;
     }
 
+    public Builder setFailOnRowError(boolean failOnRowError) {
+      _failOnRowError = failOnRowError;
+      return this;
+    }
+
     public RealtimeSegmentConfig build() {
       Map<String, FieldIndexConfigs> indexConfigByCol = Maps.newHashMapWithExpectedSize(_indexConfigByCol.size());
       for (Map.Entry<String, FieldIndexConfigs.Builder> entry : _indexConfigByCol.entrySet()) {
@@ -424,7 +439,8 @@ public class RealtimeSegmentConfig {
           _capacity, _avgNumMultiValues, Collections.unmodifiableMap(indexConfigByCol), _segmentZKMetadata, _offHeap,
           _memoryManager, _statsHistory, _partitionColumn, _partitionFunction, _partitionId, _aggregateMetrics,
           _ingestionAggregationConfigs, _defaultNullHandlingEnabled, _partitionUpsertMetadataManager,
-          _partitionDedupMetadataManager, _consumerDir, _textIndexConfig, _dropRecordOnPartitionMismatch);
+          _partitionDedupMetadataManager, _consumerDir, _textIndexConfig, _dropRecordOnPartitionMismatch,
+          _failOnRowError);
     }
   }
 }

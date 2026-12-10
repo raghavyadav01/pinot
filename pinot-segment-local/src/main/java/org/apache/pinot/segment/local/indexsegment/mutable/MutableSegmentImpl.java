@@ -163,6 +163,8 @@ public class MutableSegmentImpl implements MutableSegment {
   private final PartitionFunction _partitionFunction;
   private final int _mainPartitionId; // partition id designated for this consuming segment
   private final boolean _dropRecordOnPartitionMismatch;
+  // When set, a failure to index a row throws a RowIndexingException instead of being logged and skipped
+  private final boolean _failOnRowError;
   private final boolean _defaultNullHandlingEnabled;
   private final File _consumerDir;
 
@@ -258,6 +260,7 @@ public class MutableSegmentImpl implements MutableSegment {
     _partitionFunction = config.getPartitionFunction();
     _mainPartitionId = config.getPartitionId();
     _dropRecordOnPartitionMismatch = config.isDropRecordOnPartitionMismatch();
+    _failOnRowError = config.isFailOnRowError();
     _defaultNullHandlingEnabled = config.isNullHandlingEnabled();
     _consumerDir = new File(config.getConsumerDir());
 
@@ -1099,21 +1102,29 @@ public class MutableSegmentImpl implements MutableSegment {
     }
   }
 
+  /// Records a failure to index a value. With failOnRowError the failure is thrown instead of logged: the realtime
+  /// consumer stops on it and logs it once.
   private void recordIndexingError(String columnName, IndexType<?, ?, ?> indexType, Exception exception) {
-    _logger.error("Failed to index value for column: {} with index: {}", columnName, indexType, exception);
+    String indexMetricName = indexType.getPrettyName().toUpperCase(Locale.US);
     if (_serverMetrics != null) {
-      String indexMetricName = indexType.getPrettyName().toUpperCase(Locale.US);
       String metricKeyName = _realtimeTableName + "-" + indexMetricName + "-indexingError";
       _serverMetrics.addMeteredTableValue(metricKeyName, ServerMeter.INDEXING_FAILURES, 1);
     }
+    if (_failOnRowError) {
+      throw new RowIndexingException(columnName, indexMetricName + "_INDEX_FAILED", exception);
+    }
+    _logger.error("Failed to index value for column: {} with index: {}", columnName, indexType, exception);
   }
 
   private void recordIndexingError(String columnName, String indexType) {
-    _logger.error("Failed to index value for column: {} with index: {}", columnName, indexType);
     if (_serverMetrics != null) {
       String metricKeyName = _realtimeTableName + "-" + indexType + "-indexingError";
       _serverMetrics.addMeteredTableValue(metricKeyName, ServerMeter.INDEXING_FAILURES, 1);
     }
+    if (_failOnRowError) {
+      throw new RowIndexingException(columnName, indexType + "_NULL_VALUE", null);
+    }
+    _logger.error("Failed to index value for column: {} with index: {}", columnName, indexType);
   }
 
   private void aggregateMetrics(GenericRow row, int docId) {

@@ -563,6 +563,23 @@ public final class TableConfigUtils {
 
     String tableNameWithType = tableConfig.getTableName();
 
+    if (ingestionConfig.isFailOnRowError()) {
+      Preconditions.checkState(tableConfig.getTableType() == TableType.REALTIME,
+          "failOnRowError is only supported for REALTIME tables");
+      // A row that fails must stop consumption, so the transformers must not substitute values and continue
+      Preconditions.checkState(!ingestionConfig.isContinueOnError(),
+          "failOnRowError cannot be enabled together with continueOnError");
+      // With consistency mode NONE (and with dedup) the primary key metadata is updated before the row is indexed, so
+      // a row that then fails would leave the key pointing at a document that never becomes queryable
+      if (tableConfig.isUpsertEnabled()) {
+        UpsertConfig.ConsistencyMode consistencyMode = tableConfig.getUpsertConfig().getConsistencyMode();
+        Preconditions.checkState(consistencyMode == UpsertConfig.ConsistencyMode.SYNC
+                || consistencyMode == UpsertConfig.ConsistencyMode.SNAPSHOT,
+            "failOnRowError requires upsert consistencyMode SYNC or SNAPSHOT, got: %s", consistencyMode);
+      }
+      Preconditions.checkState(!tableConfig.isDedupEnabled(), "failOnRowError cannot be enabled together with dedup");
+    }
+
     // Batch
     if (ingestionConfig.getBatchIngestionConfig() != null) {
       BatchIngestionConfig cfg = ingestionConfig.getBatchIngestionConfig();

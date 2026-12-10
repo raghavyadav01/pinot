@@ -59,6 +59,13 @@ public class IngestionConfig extends BaseJsonConfig {
   @JsonPropertyDescription("Configs related to skip any row which has error and continue during ingestion")
   private boolean _continueOnError;
 
+  @JsonPropertyDescription("Stop realtime consumption at the first row that fails to decode, transform or index, "
+      + "before its offset is consumed, instead of skipping the row. Supersedes the stream config stopOnDecodeError, "
+      + "which only covers decoding. Every replica stops at the same offset; to resume, fix the cause (e.g. the "
+      + "schema, a transform or the source data), then reset the consuming segment, or disable failOnRowError to "
+      + "skip the row. REALTIME only; cannot be combined with continueOnError, dedup or upsert consistencyMode NONE")
+  private boolean _failOnRowError;
+
   @JsonPropertyDescription("Max consecutive failures allowed while fetching record from source.")
   private int _maxConsecutiveRecordFetchFailuresAllowed;
 
@@ -123,6 +130,10 @@ public class IngestionConfig extends BaseJsonConfig {
 
   public boolean isContinueOnError() {
     return _continueOnError;
+  }
+
+  public boolean isFailOnRowError() {
+    return _failOnRowError;
   }
 
   public boolean isRetryOnSegmentBuildPrecheckFailure() {
@@ -191,6 +202,10 @@ public class IngestionConfig extends BaseJsonConfig {
 
   public void setContinueOnError(boolean continueOnError) {
     _continueOnError = continueOnError;
+  }
+
+  public void setFailOnRowError(boolean failOnRowError) {
+    _failOnRowError = failOnRowError;
   }
 
   public void setRetryOnSegmentBuildPrecheckFailure(boolean retryOnSegmentBuildPrecheckFailure) {

@@ -346,6 +346,8 @@ public class StatelessRealtimeSegmentWriter implements Closeable {
                 _realtimeSegment.index(transformedRow, metadata);
               }
             } else {
+              // failOnRowError does not apply to a replay: it rebuilds a range the consumer already committed, and a
+              // consumer with failOnRowError never commits past a failed row, so the row was skipped by the consumer
               _logger.warn("Failed to decode message at offset {}: {}", _currentOffset, decodedResult.getException());
             }
             currentMessageFetchOffset = metadata.getNextOffset();

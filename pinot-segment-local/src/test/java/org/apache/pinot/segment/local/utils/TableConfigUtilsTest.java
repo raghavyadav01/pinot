@@ -349,6 +349,42 @@ public class TableConfigUtilsTest {
   }
 
   @Test
+  public void validateFailOnRowError() {
+    Schema schema = new Schema.SchemaBuilder().setSchemaName(TABLE_NAME).build();
+    IngestionConfig ingestionConfig = new IngestionConfig();
+    ingestionConfig.setFailOnRowError(true);
+    TableConfig tableConfig =
+        new TableConfigBuilder(TableType.REALTIME).setTableName(TABLE_NAME).setIngestionConfig(ingestionConfig).build();
+    TableConfigUtils.validateIngestionConfig(tableConfig, schema);
+
+    ingestionConfig.setContinueOnError(true);
+    assertFailOnRowErrorRejected(tableConfig, schema, "continueOnError");
+    ingestionConfig.setContinueOnError(false);
+
+    // Upsert must index the row before updating the primary key metadata
+    UpsertConfig upsertConfig = new UpsertConfig(UpsertConfig.Mode.FULL);
+    tableConfig.setUpsertConfig(upsertConfig);
+    assertFailOnRowErrorRejected(tableConfig, schema, "consistencyMode");
+    upsertConfig.setConsistencyMode(UpsertConfig.ConsistencyMode.SYNC);
+    TableConfigUtils.validateIngestionConfig(tableConfig, schema);
+    tableConfig.setUpsertConfig(null);
+
+    tableConfig.setDedupConfig(new DedupConfig());
+    assertFailOnRowErrorRejected(tableConfig, schema, "dedup");
+    tableConfig.setDedupConfig(null);
+
+    TableConfig offlineTableConfig =
+        new TableConfigBuilder(TableType.OFFLINE).setTableName(TABLE_NAME).setIngestionConfig(ingestionConfig).build();
+    assertFailOnRowErrorRejected(offlineTableConfig, schema, "REALTIME");
+  }
+
+  private static void assertFailOnRowErrorRejected(TableConfig tableConfig, Schema schema, String expectedMessage) {
+    IllegalStateException e = expectThrows(IllegalStateException.class,
+        () -> TableConfigUtils.validateIngestionConfig(tableConfig, schema));
+    assertTrue(e.getMessage().contains(expectedMessage), e.getMessage());
+  }
+
+  @Test
   public void validateIngestionConfig() {
     Schema schema = new Schema.SchemaBuilder().setSchemaName(TABLE_NAME).build();
     // null ingestion config
